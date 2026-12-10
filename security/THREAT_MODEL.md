@@ -31,6 +31,7 @@ This threat model covers the repository as shipped: the FastAPI control & data p
 - Pure ASGI security-header middleware wrapping every response — including rate-limit (`429`) and body-limit (`413`) rejections — plus constant-memory NDJSON export streaming (`session.expunge()` per 500-row keyset cursor batch) to prevent OOM on large exports.
 - Optional `METRICS_TOKEN` bearer gate for `GET /metrics`; metric label paths are normalized (UUIDs and collection names folded) and hard-capped at 200 patterns per process so scraping cannot be weaponized for memory growth.
 - Per-frame CRC32 verification on both WAL segments and `KSS2` SSTable blocks, plus exclusive `flock` (`LOCK`) on every engine shard directory and per-connection TCP deadlines (`30s`) on the storage server.
+- Transactional SQL audit events for project creation/settings/deletion, collection creation/deletion, and API-key creation/revocation. Event rows contain selected identifiers and metadata only (never API-key secrets or record payloads); listing is restricted to organization owners/admins and paginated by a stable event cursor.
 
 ## Residual Risks
 
@@ -38,4 +39,5 @@ This threat model covers the repository as shipped: the FastAPI control & data p
 - API keys are bearer credentials: they cannot be scoped to source IP or rotated automatically, and a leaked writer key grants data-plane writes until revoked or its creator loses membership. Prefer short expiry and one key per workload.
 - Access tokens cannot be individually revoked before their 15-minute expiry unless `JWT_SECRET` is rotated.
 - `GET /metrics` is unauthenticated unless `METRICS_TOKEN` is set; it exposes request counts and latency by normalized path, which can reveal traffic shape but never payloads or credentials.
+- Audit events are stored in the application database with no built-in retention, export-to-SIEM, or tamper-evident external copy; database administrators can alter them. Production compliance requirements need off-host immutable shipping and an approved retention policy.
 - Encrypted disks, TLS termination, and scheduled off-host backups must be supplied by the deployment environment.

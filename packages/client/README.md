@@ -33,6 +33,12 @@ Server-to-server code can skip interactive login by minting a project-scoped key
 
 Record updates merge fields on the server. Collection schemas are a closed, flat JSON Schema subset (up to 128 fields and 16 secondary B-tree indexes). Unknown fields are rejected. `listRecords` and `queryRecords` support O(1) keyset cursor pagination via `after`.
 
+## Errors, pagination, and retries
+
+Requests use native `fetch`; network failures, timeouts, and aborts propagate as fetch errors. Non-2xx API responses are raised as `ApiError` (with HTTP status and the server's detail payload); callers should not assume all failures are retryable. `listRecords`/`queryRecords` cursors are opaque continuation tokens: pass the returned cursor as `after` to continue, and do not synthesize or persist cursors across data/schema changes.
+
+A timeout does **not** prove that a write failed: the server may have committed it before the response was lost. Reads can generally be retried; `createRecord`, `batchCreateRecords`, imports, and other mutations should only be retried when the caller can tolerate duplicate/replayed effects or has made the operation idempotent (for example, by reusing stable record IDs and reconciling the resulting state). The SDK does not automatically retry requests.
+
 ## Build and test
 
 ```bash

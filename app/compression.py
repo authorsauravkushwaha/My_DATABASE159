@@ -39,12 +39,17 @@ def decode_record_payload(inline_data: dict[str, Any] | None, compressed_data: b
     if compressed_data is not None:
         if not compressed_data.startswith(KZ1_MAGIC):
             raise ValueError("Unsupported compressed record header")
+        if len(compressed_data) > MAX_RECORD_BYTES + len(KZ1_MAGIC):
+            raise ValueError("Compressed record exceeds maximum stored size")
         decompressor = zlib.decompressobj()
-        max_out = MAX_RECORD_BYTES * 2 + 4096
-        raw = decompressor.decompress(compressed_data[len(KZ1_MAGIC) :], max_length=max_out)
-        if decompressor.unconsumed_tail:
+        compressed = compressed_data[len(KZ1_MAGIC) :]
+        # Ask zlib for one byte beyond the allowed ceiling so oversized output
+        # is detectable without ever materializing an unbounded decompression.
+        raw = decompressor.decompress(compressed, max_length=MAX_RECORD_BYTES + 1)
+        if len(raw) > MAX_RECORD_BYTES or decompressor.unconsumed_tail:
             raise ValueError("Compressed record exceeds maximum decompressed size")
-        raw += decompressor.flush()
+        if not decompressor.eof or decompressor.unused_data:
+            raise ValueError("Compressed record is truncated or has trailing data")
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("Decoded record payload is not an object")

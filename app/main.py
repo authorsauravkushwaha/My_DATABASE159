@@ -12,6 +12,7 @@ from sqlalchemy import func, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.audit import record_audit_event
 from app.compression import MAX_RECORD_BYTES, purge_engine_namespace
 from app.db import Base, engine, get_session
 from app.metrics import get_registry, reset_registry
@@ -21,7 +22,7 @@ from app.middleware import (
     RequestBodyLimitMiddleware,
     SecurityHeadersMiddleware,
 )
-from app.models import ApiKey, Collection, Membership, Organization, Project, Record, User
+from app.models import ApiKey, AuditEvent, Collection, Membership, Organization, Project, Record, User
 from app.query_engine import (
     INDEXABLE_SCALAR_TYPES,
     MAX_COLLECTION_INDEXES,
@@ -188,6 +189,46 @@ def list_projects(organization_id: str, user: Principal = Depends(get_current_us
     return list(session.scalars(select(Project).where(Project.organization_id == organization_id).order_by(Project.created_at)))
 
 
+@app.get("/v1/organizations/{organization_id}/audit-events", tags=["operations"])
+def list_audit_events(
+    organization_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    before_id: str | None = Query(default=None, min_length=36, max_length=36),
+    user: Principal = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    """List organization audit events for owners/admins; API keys are not accepted."""
+    require_user_session(user)
+    membership = require_membership(session, user.id, organization_id)
+    if membership.role not in {"owner", "admin"}:
+        raise HTTPException(status_code=403, detail="Organization admin role required")
+    stmt = select(AuditEvent).where(AuditEvent.organization_id == organization_id)
+    if before_id is not None:
+        anchor = session.scalar(select(AuditEvent).where(
+            AuditEvent.id == before_id, AuditEvent.organization_id == organization_id,
+        ))
+        if anchor is None:
+            raise HTTPException(status_code=400, detail="Invalid audit cursor")
+        stmt = stmt.where(tuple_(AuditEvent.occurred_at, AuditEvent.id) < (anchor.occurred_at, anchor.id))
+    rows = list(session.scalars(stmt.order_by(AuditEvent.occurred_at.desc(), AuditEvent.id.desc()).limit(limit + 1)))
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        "events": [{
+            "id": event.id,
+            "occurred_at": event.occurred_at,
+            "organization_id": event.organization_id,
+            "project_id": event.project_id,
+            "actor_user_id": event.actor_user_id,
+            "event_type": event.event_type,
+            "target_type": event.target_type,
+            "target_id": event.target_id,
+            "details": event.details,
+        } for event in rows],
+        "next_before_id": rows[-1].id if has_more and rows else None,
+    }
+
+
 @app.post("/v1/organizations/{organization_id}/projects", response_model=ProjectResponse, status_code=201, tags=["projects"])
 def create_project(organization_id: str, body: ProjectCreate, user: Principal = Depends(get_current_user), session: Session = Depends(get_session)):
     require_user_session(user)
@@ -197,6 +238,10 @@ def create_project(organization_id: str, body: ProjectCreate, user: Principal = 
     project = Project(organization_id=organization_id, name=body.name.strip(), slug=body.slug)
     session.add(project)
     try:
+        session.flush()
+        record_audit_event(session, organization_id=organization_id, actor_user_id=user.id,
+                           event_type="project.created", target_type="project", target_id=project.id,
+                           project_id=project.id, details={"slug": project.slug})
         session.commit()
     except IntegrityError:
         session.rollback()
@@ -232,6 +277,9 @@ def update_project(project_id: str, body: ProjectUpdate, user: Principal = Depen
     project = get_authorized_project(project_id, user, session)
     require_project_admin(project, user, session)
     project.api_enabled = body.api_enabled
+    record_audit_event(session, organization_id=project.organization_id, actor_user_id=user.id,
+                       event_type="project.settings_updated", target_type="project", target_id=project.id,
+                       project_id=project.id, details={"api_enabled": body.api_enabled})
     session.commit()
     session.refresh(project)
     return project
@@ -242,6 +290,8 @@ def delete_project(project_id: str, user: Principal = Depends(get_current_user),
     project = get_authorized_project(project_id, user, session)
     require_project_admin(project, user, session)
     pid = project.id
+    record_audit_event(session, organization_id=project.organization_id, actor_user_id=user.id,
+                       event_type="project.deleted", target_type="project", target_id=pid, project_id=pid)
     session.delete(project)
     session.commit()
     purge_engine_namespace(pid)
@@ -401,6 +451,10 @@ def create_api_key(
         )
         session.add(key)
         try:
+            session.flush()
+            record_audit_event(session, organization_id=project.organization_id, actor_user_id=user.id,
+                               event_type="api_key.created", target_type="api_key", target_id=key.id,
+                               project_id=project.id, details={"name": body.name, "role": body.role})
             session.commit()
         except IntegrityError:
             session.rollback()
@@ -428,6 +482,9 @@ def revoke_api_key(project_id: str, key_id: str, user: Principal = Depends(get_c
         raise HTTPException(status_code=404, detail="API key not found")
     if key.revoked_at is None:
         key.revoked_at = datetime.now(timezone.utc)
+        record_audit_event(session, organization_id=project.organization_id, actor_user_id=user.id,
+                           event_type="api_key.revoked", target_type="api_key", target_id=key.id,
+                           project_id=project.id, details={"key_prefix": key.key_prefix})
         session.commit()
     return Response(status_code=204)
 
@@ -440,6 +497,10 @@ def create_collection(project_id: str, body: CollectionCreate, user: Principal =
     collection = Collection(project_id=project.id, name=body.name, schema_json=normalize_schema(body.collection_definition))
     session.add(collection)
     try:
+        session.flush()
+        record_audit_event(session, organization_id=project.organization_id, actor_user_id=user.id,
+                           event_type="collection.created", target_type="collection", target_id=collection.id,
+                           project_id=project.id, details={"name": collection.name})
         session.commit()
     except IntegrityError:
         session.rollback()
@@ -723,6 +784,9 @@ def delete_collection(project_id: str, collection_name: str, user: Principal = D
     require_project_role(project, user, session, write=True)
     collection = get_collection(project, collection_name, session)
     pid, cid = project.id, collection.id
+    record_audit_event(session, organization_id=project.organization_id, actor_user_id=user.id,
+                       event_type="collection.deleted", target_type="collection", target_id=cid,
+                       project_id=pid, details={"name": collection.name})
     session.delete(collection)
     session.commit()
     purge_engine_namespace(pid, cid)
