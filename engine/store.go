@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -189,16 +190,26 @@ func syncDir(path string) error {
 	return dir.Sync()
 }
 
+const manifestFileName = "MANIFEST.json"
+
+type runManifest struct {
+	Version int      `json:"version"`
+	Runs    []string `json:"runs"`
+}
+
+// loadRuns treats MANIFEST.json as the authoritative live-set after the first
+// compaction. Without a manifest, legacy directories keep the historical
+// behavior of discovering every SSTable.
 func loadRuns(dir string, cache *blockCache, bloomChecks, bloomSkips *atomic.Uint64) ([]*SSTable, uint64, error) {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, 0, err
 	}
-	var paths []string
+	all := make(map[string]struct{})
 	var nextID uint64
 	for _, e := range dirEntries {
 		name := e.Name()
-		if len(name) < 12 || name[:4] != "sst-" || name[len(name)-4:] != ".sst" {
+		if !isSSTableName(name) {
 			continue
 		}
 		var id uint64
@@ -208,22 +219,102 @@ func loadRuns(dir string, cache *blockCache, bloomChecks, bloomSkips *atomic.Uin
 		if id >= nextID {
 			nextID = id + 1
 		}
-		paths = append(paths, filepath.Join(dir, name))
+		all[name] = struct{}{}
 	}
-	sort.Strings(paths) // oldest first
-	runs := make([]*SSTable, 0, len(paths))
-	for _, p := range paths {
-		run, err := openSSTableWithCache(p, cache, bloomChecks, bloomSkips)
+
+	var names []string
+	manifestPath := filepath.Join(dir, manifestFileName)
+	manifestBytes, err := os.ReadFile(manifestPath)
+	if err == nil {
+		var manifest runManifest
+		if json.Unmarshal(manifestBytes, &manifest) != nil || manifest.Version != 1 || manifest.Runs == nil {
+			return nil, 0, errors.New("invalid SSTable manifest")
+		}
+		seen := make(map[string]struct{}, len(manifest.Runs))
+		for _, name := range manifest.Runs {
+			if !isSSTableName(name) || filepath.Base(name) != name {
+				return nil, 0, errors.New("invalid SSTable name in manifest")
+			}
+			if _, duplicate := seen[name]; duplicate {
+				return nil, 0, errors.New("duplicate SSTable in manifest")
+			}
+			if _, exists := all[name]; !exists {
+				return nil, 0, fmt.Errorf("manifest references missing SSTable %s", name)
+			}
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, 0, err
+	} else {
+		for name := range all {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names) // oldest first
+	runs := make([]*SSTable, 0, len(names))
+	for _, name := range names {
+		run, err := openSSTableWithCache(filepath.Join(dir, name), cache, bloomChecks, bloomSkips)
 		if err != nil {
 			return nil, 0, err
 		}
 		runs = append(runs, run)
 	}
-	// runs[0] must be newest: reverse so newest runs lead the slice.
 	for i, j := 0, len(runs)-1; i < j; i, j = i+1, j-1 {
 		runs[i], runs[j] = runs[j], runs[i]
 	}
 	return runs, nextID, nil
+}
+
+func isSSTableName(name string) bool {
+	if len(name) != 24 || !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
+		return false
+	}
+	for _, c := range name[4:20] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// persistManifest atomically switches the live SSTable set. The temporary
+// file and containing directory are synced so a successful return means the
+// rename is durable across a machine crash on filesystems honoring fsync.
+func persistManifest(dir string, runs []*SSTable) error {
+	manifest := runManifest{Version: 1, Runs: make([]string, 0, len(runs))}
+	for _, run := range runs {
+		manifest.Runs = append(manifest.Runs, filepath.Base(run.path))
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, manifestFileName+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if n, writeErr := f.Write(data); writeErr != nil {
+		err = writeErr
+	} else if n != len(data) {
+		err = errors.New("short write while persisting SSTable manifest")
+	} else {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, manifestFileName)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(dir)
 }
 
 func validateKV(key, value []byte, isDelete bool) error {
@@ -446,6 +537,9 @@ func (s *LSMStore) flushLocked() error {
 		return err
 	}
 	s.runs = append([]*SSTable{run}, s.runs...)
+	if err := persistManifest(s.dir, s.runs); err != nil {
+		return err
+	}
 	if err := s.wal.Truncate(); err != nil {
 		return err
 	}
@@ -549,6 +643,19 @@ func (s *LSMStore) compactLocked() error {
 	}
 
 	oldRuns := s.runs
+	// Commit the replacement live-set before deleting any old run. If the
+	// process dies before this atomic manifest swap, recovery uses old runs;
+	// after it, recovery uses only the complete replacement set.
+	if err := persistManifest(s.dir, newRuns); err != nil {
+		// The rename may have succeeded even if directory fsync failed. Keep
+		// both generations intact; recovery must decide from the manifest.
+		return err
+	}
+	s.runs = newRuns
+	if err := s.wal.Truncate(); err != nil {
+		return err
+	}
+	s.mem.Reset()
 	for _, old := range oldRuns {
 		if s.cache != nil {
 			s.cache.evictFile(old.path)
@@ -557,14 +664,9 @@ func (s *LSMStore) compactLocked() error {
 			return err
 		}
 	}
-	s.runs = newRuns
 	if err := syncDir(s.dir); err != nil {
 		return err
 	}
-	if err := s.wal.Truncate(); err != nil {
-		return err
-	}
-	s.mem.Reset()
 	s.compactions.Add(1)
 	return nil
 }

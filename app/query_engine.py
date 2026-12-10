@@ -383,32 +383,40 @@ def execute_collection_query(
 
 
 def stream_collection_ndjson(session: Session, project_id: str, collection_id: str, batch_size: int = 500) -> Iterator[bytes]:
-    """Stream an entire collection in constant memory using keyset cursor chunks."""
+    """Stream an entire collection in constant memory using keyset cursor chunks.
+
+    The response may be abandoned by a disconnected client. Close the session
+    in a generator finally block so a partially consumed export cannot retain a
+    checked-out database connection until garbage collection.
+    """
     cursor_anchor: tuple[Any, str] | None = None
-    while True:
-        stmt = select(Record).where(
-            Record.project_id == project_id,
-            Record.collection_id == collection_id,
-        )
-        if cursor_anchor is not None:
-            stmt = stmt.where(tuple_(Record.created_at, Record.id) > cursor_anchor)
-        stmt = stmt.order_by(Record.created_at, Record.id).limit(batch_size)
-        rows = list(session.scalars(stmt))
-        if not rows:
-            break
-        lines = []
-        for rec in rows:
-            doc = {
-                "id": rec.id,
-                "data": rec.data,
-                "created_at": rec.created_at.isoformat() if rec.created_at else None,
-                "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
-            }
-            lines.append(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
-        cursor_anchor = (rows[-1].created_at, rows[-1].id)
-        for rec in rows:
-            session.expunge(rec)
-        yield ("\n".join(lines) + "\n").encode("utf-8")
+    try:
+        while True:
+            stmt = select(Record).where(
+                Record.project_id == project_id,
+                Record.collection_id == collection_id,
+            )
+            if cursor_anchor is not None:
+                stmt = stmt.where(tuple_(Record.created_at, Record.id) > cursor_anchor)
+            stmt = stmt.order_by(Record.created_at, Record.id).limit(batch_size)
+            rows = list(session.scalars(stmt))
+            if not rows:
+                break
+            lines = []
+            for rec in rows:
+                doc = {
+                    "id": rec.id,
+                    "data": rec.data,
+                    "created_at": rec.created_at.isoformat() if rec.created_at else None,
+                    "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+                }
+                lines.append(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+            cursor_anchor = (rows[-1].created_at, rows[-1].id)
+            for rec in rows:
+                session.expunge(rec)
+            yield ("\n".join(lines) + "\n").encode("utf-8")
+    finally:
+        session.close()
 
 
 def compact_collection_records(session: Session, project: Project, collection: Collection) -> dict[str, Any]:

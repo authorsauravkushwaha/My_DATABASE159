@@ -60,7 +60,7 @@ The Go engine is experimental; do not rely on it as the sole copy of critical da
 
 - A batch is atomic within one shard, but a batch spanning shards can partially commit if a shard fails. Gateway collection batches route to one shard; arbitrary engine-level batches may not.
 - Keep the configured shard count unchanged when reopening an existing engine directory. Changing it alters key routing and can make existing data inaccessible; there is currently no resharding procedure.
-- Compaction does not yet use an atomic manifest. An interruption during compaction can leave old and new SSTables together, potentially resurrecting deleted records on recovery. Replication and point-in-time recovery are not yet implemented.
+- Compaction uses an fsync'd atomic live-run manifest: recovery loads only the committed SSTable set, so stale files left behind by interrupted cleanup are ignored. WAL replay remains part of recovery; filesystem/device guarantees still matter. Replication and point-in-time recovery are not implemented, so maintain tested backups.
 
 ## Quickstart with Docker Compose
 
@@ -97,6 +97,7 @@ bash scripts/dev.sh
 | `GET /v1/projects/{id}/storage` | Per-project and per-collection raw bytes, stored bytes, compression ratio, shard spread, and LSM engine stats. |
 | `POST/GET /v1/projects/{id}/api-keys` · `DELETE .../api-keys/{key}` | Mint (secret shown once), list, and revoke project-scoped `reader`/`writer` API keys with optional expiry. |
 | `GET /metrics` | Prometheus text metrics: request counters, latency histograms, build info (optionally gated by `METRICS_TOKEN`). |
+| `GET /v1/organizations/{id}/audit-events` | Owner/admin-only, tenant-scoped audit history for project, collection, and API-key administrative changes; paginated with `before_id`. |
 
 Authentication accepts either a 15-minute session JWT or a project-scoped `klr_…` API key. Two fixed-window rate limiters ship in-process — a strict per-IP window on `/v1/auth/*` (default 20/min) and a global window (default 1200/min), tunable via `RATE_LIMIT_*` environment variables.
 
