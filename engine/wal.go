@@ -136,7 +136,7 @@ func decodeBinaryBatch(payload []byte) ([]walEntry, error) {
 		klen := int(binary.BigEndian.Uint16(payload[pos+1 : pos+3]))
 		vlen := int(binary.BigEndian.Uint32(payload[pos+3 : pos+7]))
 		pos += 7
-		if klen == 0 || klen > 4096 || vlen < 0 || pos+klen+vlen > len(payload) {
+		if klen == 0 || klen > 4096 || (op == walDelOp && vlen != 0) || pos+klen+vlen > len(payload) {
 			return nil, errors.New("corrupt WAL binary entry lengths")
 		}
 		key := string(payload[pos : pos+klen])
@@ -203,6 +203,9 @@ func (w *WAL) Replay() ([]walEntry, error) {
 			}
 			if legacy.Op != walSetOp && legacy.Op != walDelOp {
 				return nil, errors.New("unknown WAL operation")
+			}
+			if legacy.Key == "" || len(legacy.Key) > 4096 {
+				return nil, errors.New("corrupt legacy WAL key")
 			}
 			var val []byte
 			if legacy.Op == walSetOp {

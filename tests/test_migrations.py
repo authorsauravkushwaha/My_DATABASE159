@@ -38,7 +38,7 @@ def test_application_identity_migration_preserves_existing_records(tmp_path):
     root = Path(__file__).resolve().parents[1]
     def alembic(*args):
         subprocess.run([sys.executable, '-m', 'alembic', *args], cwd=root, env=env, check=True, capture_output=True, text=True)
-    alembic('upgrade', '0003')
+    alembic('upgrade', '0004')
     engine = create_engine(url)
     try:
         with engine.begin() as connection:
@@ -52,7 +52,7 @@ def test_application_identity_migration_preserves_existing_records(tmp_path):
             assert connection.execute(text('SELECT app_users_enabled FROM collections')).scalar_one() == 0
             record = connection.execute(text('SELECT data, app_user_id FROM records')).one()
             assert 'preserved' in record[0] and record[1] is None
-        alembic('downgrade', '0003')
+        alembic('downgrade', '0004')
         with engine.connect() as connection:
             assert 'preserved' in connection.execute(text('SELECT data FROM records')).scalar_one()
         alembic('upgrade', 'head')

@@ -37,9 +37,9 @@ Back up the SQL database and stop writers before applying schema changes:
 .venv/bin/python -m alembic upgrade head
 ```
 
-Migration **0004** adds application users, OTP challenges, opt-in settings, and record ownership. Existing projects and collections default to disabled; existing record payloads remain intact. SQLite migration 0004 rebuilds the records table to add its foreign key, so plan maintenance time and sufficient disk space for a large database.
+Migration **0005** adds application users, OTP challenges, opt-in settings, and record ownership. Existing projects and collections default to disabled; existing record payloads remain intact. SQLite migration 0005 rebuilds the records table to add its foreign key, so plan maintenance time and sufficient disk space for a large database.
 
-A downgrade to 0003 deletes application accounts/challenges/settings and removes owner IDs from records. Record payloads survive as workspace records, but ownership and identity are lost. Downgrades are not a backup/restore plan.
+A downgrade to 0004 deletes application accounts/challenges/settings and removes owner IDs from records. Record payloads survive as workspace records, but ownership and identity are lost. Downgrades are not a backup/restore plan.
 
 ### 2. Configure delivery
 

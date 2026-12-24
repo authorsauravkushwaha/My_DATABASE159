@@ -65,6 +65,21 @@ func decodeBatch(body io.Reader) (batchEnvelope, error) {
 	if total == 0 || total > maxBatchItems {
 		return env, fmt.Errorf("batch must contain between 1 and %d operations", maxBatchItems)
 	}
+	// A key may be mutated only once per batch: repeated writes/deletes make
+	// the final state order-dependent and obscure caller mistakes.
+	seen := make(map[string]struct{}, total)
+	for _, record := range env.Records {
+		if _, exists := seen[record.ID]; exists {
+			return env, fmt.Errorf("duplicate record ID in batch: %s", record.ID)
+		}
+		seen[record.ID] = struct{}{}
+	}
+	for _, id := range env.Deletes {
+		if _, exists := seen[id]; exists {
+			return env, fmt.Errorf("record ID occurs more than once in batch: %s", id)
+		}
+		seen[id] = struct{}{}
+	}
 	return env, nil
 }
 

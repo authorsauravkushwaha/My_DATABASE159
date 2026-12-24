@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- **Application identity and unified datasets**: reversible migration `0004` adds project-scoped `app_users`, expiring single-use HMAC-digested `otp_challenges`, explicit project/collection opt-ins, and record ownership with a composite project/user foreign key. Legacy records remain workspace-owned.
+- **Application identity and unified datasets**: reversible migration `0005` adds project-scoped `app_users`, expiring single-use HMAC-digested `otp_challenges`, explicit project/collection opt-ins, and record ownership with a composite project/user foreign key. Legacy records remain workspace-owned.
 - **Public application API**: verified signup, password-plus-email-OTP login, resend/password recovery, bounded JSON profiles, separate project-audience app JWTs, all-session revocation, and owner-scoped cursor CRUD using existing compression/indexing.
 - **OTP safeguards**: 10-minute expiry, five attempts, SQL-persisted send quotas/cooldown, password lockouts, serialized consumption, TLS-required SMTP, fail-closed delivery configuration, and an explicitly development-only private file mailbox. Validation errors omit credential input values.
 - **Application users dashboard**: pending/verified/disabled customer directory, profile inspection, account suspension/re-enable with revocation, dataset opt-ins, delivery status, and a real isolated signup/OTP/owned-record test flow. Data explorer displays owner IDs.

@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -99,6 +101,42 @@ func persistRuns(dir string, runs []*SSTable, nextID uint64) error {
 	return writeMetadata(filepath.Join(dir, manifestName), runManifest{1, nextID, names})
 }
 
+// readRunManifest accepts main's original unwrapped live-set format solely as
+// an upgrade path. Envelope-like metadata must pass checksum validation; it
+// must never be reinterpreted as a legacy directory listing on corruption.
+func readRunManifest(path string, diskNextID uint64) (runManifest, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return runManifest{}, false, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return runManifest{}, false, err
+	}
+	_, hasPayload := fields["payload"]
+	_, hasChecksum := fields["sha256"]
+	if hasPayload || hasChecksum {
+		var manifest runManifest
+		err := readMetadata(path, &manifest)
+		return manifest, false, err
+	}
+	var old struct {
+		Version int      `json:"version"`
+		Runs    []string `json:"runs"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&old); err != nil {
+		return runManifest{}, false, err
+	}
+	if decoder.Decode(new(any)) != io.EOF || old.Version != 1 || old.Runs == nil {
+		return runManifest{}, false, errors.New("invalid legacy SSTable manifest")
+	}
+	// The original loader determined recency by filename, not list order.
+	sort.Sort(sort.Reverse(sort.StringSlice(old.Runs)))
+	return runManifest{Version: 1, NextID: diskNextID, Runs: old.Runs}, true, nil
+}
+
 func loadRuns(dir string, cache *blockCache, bloomChecks, bloomSkips *atomic.Uint64) ([]*SSTable, uint64, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -114,8 +152,7 @@ func loadRuns(dir string, cache *blockCache, bloomChecks, bloomSkips *atomic.Uin
 			}
 		}
 	}
-	var manifest runManifest
-	err = readMetadata(filepath.Join(dir, manifestName), &manifest)
+	manifest, upgradeManifest, err := readRunManifest(filepath.Join(dir, manifestName), diskNextID)
 	legacy := errors.Is(err, os.ErrNotExist)
 	if err != nil && !legacy {
 		return nil, 0, err // Never guess the live set when metadata is corrupt.
@@ -141,7 +178,7 @@ func loadRuns(dir string, cache *blockCache, bloomChecks, bloomSkips *atomic.Uin
 		}
 		runs = append(runs, run)
 	}
-	if legacy {
+	if legacy || upgradeManifest {
 		if err := persistRuns(dir, runs, manifest.NextID); err != nil {
 			return nil, 0, err
 		}

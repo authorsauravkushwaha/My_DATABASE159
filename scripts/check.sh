@@ -3,7 +3,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 PYTHON="$ROOT/.venv/bin/python"
-[[ -x "$PYTHON" ]] || { echo 'Run bash scripts/setup.sh first.' >&2; exit 1; }
+[[ -x "$PYTHON" ]] || {
+  echo 'Missing project virtualenv: run `bash scripts/setup.sh` (or create .venv and install requirements-dev.txt) first.' >&2
+  exit 1
+}
+"$PYTHON" -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11+ required"' || {
+  echo 'The project virtualenv must use Python 3.11+.' >&2; exit 1;
+}
 for tool in node npm go; do command -v "$tool" >/dev/null || { echo "$tool is required for the full check." >&2; exit 1; }; done
 node scripts/check-workspace.mjs
 npm ci

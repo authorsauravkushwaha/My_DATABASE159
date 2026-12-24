@@ -59,3 +59,7 @@ From the repository root with Go 1.22+ installed:
 ```
 
 `manifest_test.go` reconstructs persisted crash boundaries before/after manifest publication, before WAL checkpoint, and during input cleanup. It covers split/empty compactions, dropped tombstones, legacy adoption, invalid metadata, missing runs, unpublished outputs, and blocked writes after publication/checkpoint failures. `layout_test.go` and the POSIX-only `layout_lock_test.go` cover layout adoption, mismatch/corruption rejection, mode confusion, and root-lock lifecycle. These deterministic tests do not replace power-loss testing on the deployment filesystem or restore drills.
+
+## Compatibility with the original main-branch manifest
+
+The earlier main-branch engine wrote an unwrapped `{version: 1, runs: [...]}` manifest. On first open this format is strictly validated, its committed live set is loaded (never all files in the directory), and it is atomically upgraded to the checksummed envelope. Missing or invalid referenced runs abort the upgrade. Both empty and non-empty committed sets are supported. Metadata containing envelope fields must pass checksum validation and cannot fall back to the legacy format. Back up before upgrade and do not downgrade an upgraded directory.

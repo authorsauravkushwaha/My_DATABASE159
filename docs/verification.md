@@ -1,8 +1,14 @@
 # Release verification
 
+## PR integration with current main
+
+Resolved overlapping manifest implementations while preserving main's audit events, compressed-input bounds, WAL fuzz coverage, gateway validation, and export-session cleanup. Application identity now uses migration `0005` after main's existing audit-events migration `0004`. Added tests for upgrading main's original unwrapped manifest without resurrecting stale runs.
+
+Reverified after integration: **83 Python tests passed**, 1 PostgreSQL test skipped; **31 SDK/dashboard tests passed**; engine/gateway race tests and Go vet passed; ESLint, Ruff, TypeScript/vue-tsc, production builds, and migration round trips passed. The original PR CI also passed browser, control-plane, Go, shell, and secret-scan checks; its workspace job failed specifically at `npm audit` after lint, typechecks, tests, and builds passed. Latest `npm ci` reports **8 dependency advisories (2 moderate, 4 high, 2 critical)**. No audit bypass or dependency changes were introduced during conflict resolution.
+
 ## Application identity and unified datasets — 2026-12-05
 
-Locally verified additions include migration `0004`, project-scoped customers, email OTP signup/login/recovery, owner-scoped datasets, administrator controls, and the dashboard signup tester.
+Locally verified additions include migration `0005`, project-scoped customers, email OTP signup/login/recovery, owner-scoped datasets, administrator controls, and the dashboard signup tester.
 
 | Check | Result |
 | --- | --- |

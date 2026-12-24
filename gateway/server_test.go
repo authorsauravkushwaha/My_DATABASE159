@@ -151,6 +151,8 @@ func TestGatewayBatchPurgeAndStatsAuthorizationAndValidation(t *testing.T) {
 		`{"records":[{"id":"","data":{"title":"x"}}]}`,
 		`{"records":[{"id":"r1","data":{"title":123}}]}`,
 		`{"records":[{"id":"r1","data":{"unknown":"x"}}]}`,
+		`{"records":[{"id":"r1","data":{"title":"x"}},{"id":"r1","data":{"title":"y"}}]}`,
+		`{"records":[{"id":"r1","data":{"title":"x"}}],"deletes":["r1"]}`,
 	} {
 		if w := request(s, "POST", "/v1/data/p1/c1/batch", badBatch, "valid"); w.Code != 422 {
 			t.Fatalf("batch=%s got status=%d", badBatch, w.Code)

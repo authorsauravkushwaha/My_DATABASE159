@@ -104,6 +104,7 @@ bash scripts/dev.sh
 | `GET /v1/projects/{id}/storage` | Per-project and per-collection raw bytes, stored bytes, compression ratio, shard spread, and LSM engine stats. |
 | `POST/GET /v1/projects/{id}/api-keys` · `DELETE .../api-keys/{key}` | Mint (secret shown once), list, and revoke project-scoped `reader`/`writer` API keys with optional expiry. |
 | `GET /metrics` | Prometheus text metrics: request counters, latency histograms, build info (optionally gated by `METRICS_TOKEN`). |
+| `GET /v1/organizations/{id}/audit-events` | Owner/admin-only, tenant-scoped audit history for project, collection, and API-key administrative changes; paginated with `before_id`. |
 
 Authentication accepts either a 15-minute session JWT or a project-scoped `klr_…` API key. Two fixed-window rate limiters ship in-process — a strict per-IP window on `/v1/auth/*` (default 20/min) and a global window (default 1200/min), tunable via `RATE_LIMIT_*` environment variables.
 
@@ -116,7 +117,7 @@ Open **Application users** to manage your application's customers alongside its 
 - The dashboard shows pending/verified/disabled customers, owned-record counts, delivery status, and a real signup → OTP → user-data test flow. Data explorer shows each record's owner.
 - OTP codes expire in 10 minutes, allow five attempts, and have persistent per-account resend quotas. Passwords use PBKDF2 hashing; production codes use keyed digests and are never returned by the API.
 
-**Setup:** run `alembic upgrade head` for migration **0004**, configure SMTP, and enable project authentication plus selected collections in **Application users**. Without delivery configuration the OTP API fails closed. For local-only testing explicitly use `APP_ENV=development` and `OTP_DELIVERY=file`; codes go to the private, ignored `.kestrel/otp-outbox.ndjson` mailbox.
+**Setup:** run `alembic upgrade head` for migration **0005**, configure SMTP, and enable project authentication plus selected collections in **Application users**. Without delivery configuration the OTP API fails closed. For local-only testing explicitly use `APP_ENV=development` and `OTP_DELIVERY=file`; codes go to the private, ignored `.kestrel/otp-outbox.ndjson` mailbox.
 
 See [application identity setup, endpoint reference, SDK examples, and security boundaries](docs/application-identity.md). This does not add SMS OTP or automatically replicate identity into the experimental Go engine.
 

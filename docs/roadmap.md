@@ -13,7 +13,7 @@
 
 ## Delivered since v0.3
 
-- Project application signup, password-plus-email OTP login/recovery, bounded user profiles, persistent verification safeguards, revocable app sessions, owner-scoped datasets, and administrator customer management (migration `0004`). SMTP and explicit local test-mailbox delivery are supported; workspace administrator authentication remains separate.
+- Project application signup, password-plus-email OTP login/recovery, bounded user profiles, persistent verification safeguards, revocable app sessions, owner-scoped datasets, and administrator customer management (migration `0005`). SMTP and explicit local test-mailbox delivery are supported; workspace administrator authentication remains separate.
 
 - Bounded, indexed-filter collection aggregates, logical query plans, typed SDK methods, and a full-collection Insights panel with demo and cancellation support.
 
