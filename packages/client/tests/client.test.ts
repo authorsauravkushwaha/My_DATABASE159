@@ -106,3 +106,53 @@ describe('KestrelClient', () => {
     expect(fetch.mock.calls[3]?.[0]).toBe('/api/v1/projects/p1/data/notes/query');
   });
 });
+
+describe('analytics client', () => {
+  it('encodes aggregate/explain paths, JSON bodies, and auth with cancellable requests', async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => response({ rows: [], matched: 0 }));
+    const client = new KestrelClient({ fetch, token: 'read-only-key' });
+    const controller = new AbortController();
+    const query = { filters: [{ field: 'price', op: 'gte' as const, value: 10 }], group_by: ['in_stock'], metrics: [{ op: 'sum' as const, field: 'price', alias: 'total' }] };
+    await client.aggregateRecords('project/id', 'sales #', query, controller.signal);
+    expect(fetch.mock.calls[0]?.[0]).toBe('/api/v1/projects/project%2Fid/data/sales%20%23/aggregate');
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual(query);
+    expect(fetch.mock.calls[0]?.[1]?.headers).toMatchObject({ Authorization: 'Bearer read-only-key', 'Content-Type': 'application/json' });
+    await client.explainRecords('project/id', 'sales #', { filters: query.filters }, controller.signal);
+    expect(fetch.mock.calls[1]?.[0]).toBe('/api/v1/projects/project%2Fid/data/sales%20%23/explain');
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toEqual({ filters: query.filters });
+    controller.abort();
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+  it('propagates aggregate safety-limit errors', async () => {
+    const client = new KestrelClient({ fetch: vi.fn(async () => response({ detail: 'Aggregation exceeds 1,000 groups' }, 422)) });
+    await expect(client.aggregateRecords('p', 'sales', { metrics: [{ op: 'count', alias: 'rows' }] })).rejects.toMatchObject({ status: 422, message: 'Aggregation exceeds 1,000 groups' });
+  });
+});
+
+describe('project application identity', () => {
+  it('keeps application and workspace tokens in separate clients and encodes all routes', async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => response({ challenge_id: 'opaque', expires_in: 600, message: 'If eligible, a verification code has been sent.' }, 202));
+    const workspace = new KestrelClient({ fetch, token: 'workspace-session' });
+    const application = new KestrelClient({ fetch });
+    await workspace.getApplicationAuth('p/id');
+    await workspace.setApplicationAuth('p/id', { enabled: true, enabled_collections: ['notes'] });
+    await application.applicationSignup('p/id', 'customer@example.com');
+    expect(fetch.mock.calls[0]?.[0]).toBe('/api/v1/projects/p%2Fid/app-auth');
+    expect(fetch.mock.calls[0]?.[1]?.headers).toHaveProperty('Authorization', 'Bearer workspace-session');
+    expect(fetch.mock.calls[2]?.[0]).toBe('/api/v1/app/p%2Fid/auth/signup');
+    expect(fetch.mock.calls[2]?.[1]?.headers).not.toHaveProperty('Authorization');
+    await application.verifyApplicationOtp('p/id', { challenge_id: 'opaque', code: '123456', password: 'a-long-password-123' });
+    application.setToken('app-session');
+    await application.createOwnedRecord('p/id', 'notes #', { title: 'My record' });
+    expect(fetch.mock.calls[4]?.[0]).toBe('/api/v1/app/p%2Fid/data/notes%20%23');
+    expect(fetch.mock.calls[4]?.[1]?.headers).toHaveProperty('Authorization', 'Bearer app-session');
+    expect(JSON.parse(String(fetch.mock.calls[4]?.[1]?.body))).toEqual({ data: { title: 'My record' } });
+    await workspace.listApplicationUsers('p/id', { after: 'u/id', limit: 10 });
+    expect(fetch.mock.calls[5]?.[0]).toBe('/api/v1/projects/p%2Fid/app-users?limit=10&after=u%2Fid');
+    await application.listOwnedRecords('p/id', 'notes #', { after: 'r/id' });
+    expect(fetch.mock.calls[6]?.[0]).toBe('/api/v1/app/p%2Fid/data/notes%20%23?limit=50&after=r%2Fid');
+    await application.requestApplicationOtp('p/id', { email: 'customer@example.com', purpose: 'password_reset' });
+    expect(JSON.parse(String(fetch.mock.calls[7]?.[1]?.body))).toEqual({ email: 'customer@example.com', purpose: 'password_reset' });
+    expect(fetch.mock.calls[5]?.[1]?.headers).toHaveProperty('Authorization', 'Bearer workspace-session');
+  });
+});

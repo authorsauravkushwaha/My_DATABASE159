@@ -25,3 +25,6 @@ test-results/
 playwright-report/
 *.tsbuildinfo
 .kestrel/
+
+# Local toolchains and build caches
+.cache/

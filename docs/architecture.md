@@ -59,3 +59,27 @@ SecurityHeadersMiddleware  -> headers on every response, including 413/429 rejec
 
 - The dashboard reads/writes the control-plane database (`Record` + `RecordFieldIndex`). The Go gateway reads/writes the sharded Go LSM engine (`engine/`). Deleting a collection or project in the control plane purges matching `<project_id>/<collection>/` keys in the Go engine when `STORAGE_ENGINE_ADDR` is configured, though live dual-write replication between PostgreSQL and the Go engine is intentionally left explicit rather than hidden behind distributed two-phase commit.
 - Tokens stay in memory in the browser; refresh-token rotation, MFA, and distributed Raft consensus across multiple storage nodes remain future milestones.
+
+## Storage publication and recovery
+
+Each LSM directory owns a checksummed, versioned `MANIFEST.json` listing live SSTables in newest-first order and the next file ID. A flush or compaction writes and fsyncs its output files, atomically publishes the entire replacement manifest, fsyncs the directory, checkpoints the WAL, and only then retires obsolete inputs. Recovery opens only the committed live set; leftover unpublished outputs and retired inputs never affect reads. An empty manifest is meaningful: compaction may have removed every record and tombstone.
+
+If manifest publication or WAL checkpointing fails, the store retains recovery inputs and refuses further mutations until close/reopen. This includes ambiguous errors after rename but before directory fsync. Metadata corruption, unsupported versions, invalid run paths, and missing committed SSTables fail closed instead of falling back to a directory scan. Legacy directories without a manifest are adopted once using their existing filename ordering.
+
+Sharded roots additionally own checksummed `SHARDING.json` metadata pinning the shard count and routing algorithm. An exclusive POSIX root lock serializes layout validation and startup as well as existing per-shard locks. Legacy roots require a complete, matching set of shard directories. This does not add cross-shard transactions, replication, or online resharding. The existing Windows lock implementation is not cross-process exclusive; use POSIX for these locking guarantees.
+
+See [storage recovery and upgrades](storage-recovery.md) for operational constraints.
+
+## Bounded analytics and logical query plans
+
+`plan_collection_query` is shared by record queries, `/explain`, and `/aggregate`. It scopes candidates by project/collection, adds primary/secondary-index constraints, and records which filters require residual checks. Numeric candidates use conservative bounds because the index stores floating-point values; exact decoded-record checks preserve large-integer semantics. String checks account for truncated index keys.
+
+`app/analytics.py` computes count/sum/avg/min/max over keyset chunks of decoded candidates, bounded by 100,000 candidates, 1,000 distinct groups, and 4 MiB of serialized group keys. Limits fail explicitly; output-row limits never shorten the calculation. This is operational analysis over the SQL control-plane records, not analytics over the separate Go engine or an OLAP replacement. `/explain` reports a logical plan without scanning record payloads and is not the SQL optimizer's physical EXPLAIN. See [analytics semantics and API examples](analytics.md).
+
+## Application identity and shared datasets
+
+Workspace `users`/`memberships` administer the platform; separate project-scoped `app_users` represent application customers. `otp_challenges` keeps only keyed digests, purpose, expiry, attempts, and consumption metadata. A per-account SQL write lock serializes sends, guesses, and consumption across SQLite/PostgreSQL, while persistent counters supplement the process-local strict auth IP limiter.
+
+Migration `0005` introduces opt-in project authentication, per-collection application access, and `records.app_user_id`. A composite project/user foreign key prevents cross-project ownership. The application data router always constrains project, collection, and authenticated owner, reusing schema validation, compressed record storage, and field-index maintenance. Existing administrator records remain unassigned and are never exposed by opting a collection in.
+
+Application JWTs have a separate token type, project audience, and database-backed session version. Password reset, logout-all, and account state changes revoke previous sessions and pending codes. They cannot authorize workspace or Go gateway administration. SMTP delivery requires TLS; local file delivery is explicit development-only and never served over HTTP. The dashboard uses separate client instances for customer testing and administrator access. Identity and owner links live in the SQL data plane, not replicated to the Go LSM store. See [application identity](application-identity.md) for setup, limitations, and operational requirements.

@@ -8,11 +8,13 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
     String,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -60,6 +62,7 @@ class Project(Base):
     name: Mapped[str] = mapped_column(String(120))
     slug: Mapped[str] = mapped_column(String(80))
     api_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    app_auth_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     collections: Mapped[list["Collection"]] = relationship(cascade="all, delete-orphan", passive_deletes=True)
 
@@ -70,6 +73,7 @@ class Collection(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(63))
+    app_users_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     schema_json: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -78,12 +82,16 @@ class Record(Base):
     __tablename__ = "records"
     __table_args__ = (
         UniqueConstraint("collection_id", "id", name="uq_record_collection_id"),
+        ForeignKeyConstraint(["project_id", "app_user_id"], ["app_users.project_id", "app_users.id"],
+                             name="fk_records_app_user", ondelete="CASCADE"),
+        Index("ix_records_app_owner_cursor", "project_id", "collection_id", "app_user_id", "created_at", "id"),
         Index("ix_records_collection_cursor", "project_id", "collection_id", "created_at", "id"),
         Index("ix_records_collection_shard", "collection_id", "shard_key"),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     collection_id: Mapped[str] = mapped_column(ForeignKey("collections.id", ondelete="CASCADE"), index=True)
+    app_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     inline_data: Mapped[dict | None] = mapped_column("data", JSON, nullable=True)
     compressed_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     raw_size_bytes: Mapped[int] = mapped_column(Integer, default=0)
@@ -174,3 +182,41 @@ class RecordFieldIndex(Base):
     str_value: Mapped[str | None] = mapped_column(String(512), nullable=True)
     num_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     bool_value: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
+
+class AppUser(Base):
+    """Application customers, never workspace principals or organization members."""
+    __tablename__ = "app_users"
+    __table_args__ = (
+        UniqueConstraint("project_id", "email", name="uq_app_users_project_email"),
+        UniqueConstraint("project_id", "id", name="uq_app_users_project_id"),
+        Index("ix_app_users_project_created", "project_id", "created_at", "id"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    email: Mapped[str] = mapped_column(String(320))
+    password_hash: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    profile: Mapped[dict] = mapped_column(JSON, default=dict)
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    session_version: Mapped[int] = mapped_column(Integer, default=0)
+    last_otp_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    otp_window_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    otp_sent_count: Mapped[int] = mapped_column(Integer, default=0)
+    password_failures: Mapped[int] = mapped_column(Integer, default=0)
+    password_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class OtpChallenge(Base):
+    __tablename__ = "otp_challenges"
+    __table_args__ = (UniqueConstraint("app_user_id", "purpose", name="uq_otp_user_purpose"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    app_user_id: Mapped[str] = mapped_column(ForeignKey("app_users.id", ondelete="CASCADE"))
+    purpose: Mapped[str] = mapped_column(String(24))
+    code_digest: Mapped[str] = mapped_column(String(64))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

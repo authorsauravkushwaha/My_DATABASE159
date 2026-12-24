@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import type { DataRecord, FilterOperator, Json } from '@kestrel/client';
+import type { DataRecord, FilterOperator, Json, QueryFilter } from '@kestrel/client';
 import { api, state, currentProject, loadStorage, notify, errorMessage } from '../lib/store';
 import { downloadJson, downloadText, formatBytes, generateSampleBatch, parseBatchInput, parseObject, sampleData } from '../lib/schema';
 import Icon from '../components/Icon.vue';
 import Modal from '../components/Modal.vue';
+import CollectionInsights from '../components/CollectionInsights.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -15,6 +16,9 @@ const loading = ref(false);
 const error = ref('');
 const modalError = ref('');
 const query = ref('');
+const insightsOpen = ref(false);
+const insightsFilters = shallowRef<QueryFilter[]>([]);
+watch([() => state.projectId, collectionName], () => { insightsOpen.value = false; });
 
 // Keyset cursor stack for O(1) deep pagination across large datasets
 const limit = 25;
@@ -152,6 +156,14 @@ function clearServerQuery() {
   cursorStack.value = [undefined];
   void load();
 }
+function openInsights() {
+  try {
+    insightsFilters.value = activeServerQuery.value && filterField.value && filterRawValue.value.trim() !== ''
+      ? [{ field: filterField.value, op: filterOp.value, value: coerceFilterValue(filterField.value, filterOp.value, filterRawValue.value.trim()) }]
+      : [];
+    insightsOpen.value = true;
+  } catch (e) { error.value = errorMessage(e); }
+}
 function openAdd() { if (!collection.value) return; adding.value = true; editing.value = null; modalError.value = ''; editor.value = JSON.stringify(sampleData(collection.value.schema), null, 2); }
 function openEdit(record: DataRecord) { editing.value = record; adding.value = false; modalError.value = ''; editor.value = JSON.stringify(record.data, null, 2); }
 function openBulk() {
@@ -239,6 +251,7 @@ function chooseCollection(name: string) {
   <div class="page-heading">
     <div><div class="eyebrow">EVERY RECORD, ACCOUNTED FOR</div><h1>Data explorer<span class="heading-dot">.</span></h1><p>Browse with O(1) keyset cursors, filter via B-tree indexes, bulk-ingest batches, and stream NDJSON datasets.</p></div>
     <div class="heading-actions">
+      <button class="button secondary" :disabled="!collection || !currentProject?.api_enabled" @click="openInsights"><Icon name="bolt" :size="15" />Insights</button>
       <button class="button secondary" :disabled="!collection" @click="openBulk"><Icon name="upload" :size="15" />Bulk ingest</button>
       <button class="button primary" :disabled="!collection" @click="openAdd"><Icon name="plus" :size="16" />Add record</button>
     </div>
@@ -296,11 +309,12 @@ function chooseCollection(name: string) {
     <div v-else-if="!filtered.length" class="empty-state"><h2>{{ records.length ? 'No matching records' : 'No records yet' }}</h2><p>{{ records.length ? 'Try clearing the page search or switching pages.' : 'Add a validated JSON record or bulk-ingest a batch to see it in this table.' }}</p><div class="empty-actions"><button v-if="!records.length" class="button secondary" @click="openBulk"><Icon name="upload" :size="15" />Bulk ingest</button><button v-if="!records.length" class="button primary" @click="openAdd"><Icon name="plus" :size="16" />Add first record</button></div></div>
     <div v-else class="table-scroll">
       <table class="data-table">
-        <thead><tr><th class="row-number">#</th><th>id</th><th v-for="col in columns" :key="col">{{ col }}<span class="column-type">{{ collection?.schema.properties[col]?.type }}</span></th><th>updated</th><th class="actions-cell">Actions</th></tr></thead>
+        <thead><tr><th class="row-number">#</th><th>id</th><th>Owner<span class="column-type">Application user</span></th><th v-for="col in columns" :key="col">{{ col }}<span class="column-type">{{ collection?.schema.properties[col]?.type }}</span></th><th>updated</th><th class="actions-cell">Actions</th></tr></thead>
         <tbody>
           <tr v-for="(record, idx) in filtered" :key="record.id">
             <td class="row-number">{{ pageIndex * limit + idx + 1 }}</td>
             <td><code class="record-id">{{ record.id }}</code></td>
+            <td><code v-if="record.app_user_id" class="record-id">{{ record.app_user_id }}</code><span v-else class="muted">Workspace</span></td>
             <td v-for="col in columns" :key="col"><span class="cell-value">{{ formatCell(record.data[col]) }}</span></td>
             <td class="muted small">{{ record.updated_at.slice(0, 10) }}</td>
             <td class="actions-cell"><button class="icon-button" :aria-label="`Edit record ${record.id}`" @click="openEdit(record)"><Icon name="edit" :size="16" /></button><button class="icon-button danger-text" :aria-label="`Delete record ${record.id}`" @click="deleting = record"><Icon name="trash" :size="16" /></button></td>
@@ -311,6 +325,7 @@ function chooseCollection(name: string) {
     <footer class="table-footer"><span>Page {{ pageIndex + 1 }} · Showing {{ filtered.length }} of {{ records.length }} loaded records (keyset cursor)</span><div><button class="button secondary small-button" :disabled="pageIndex === 0 || loading" @click="goPrevPage">Previous</button><button class="button secondary small-button" :disabled="!hasMore || loading" @click="goNextPage">Next</button></div></footer>
   </section>
   <p class="below-table"><Icon name="shield" :size="15" /><span>Records are stored with transparent Zlib payload compression (<code>KZ1</code>) and paginated via O(1) keyset cursors. Use <strong>Export NDJSON</strong> to stream full collections in constant memory.</span></p>
+  <CollectionInsights v-if="insightsOpen && collection" :project-id="state.projectId" :collection="collection" :filters="insightsFilters" @close="insightsOpen = false" />
   <Modal v-if="adding || editing" :title="editing ? 'Edit record' : 'Add record'" wide @close="adding = false; editing = null">
     <p>Provide a JSON object matching the <strong>{{ collectionName }}</strong> schema (up to 512 KiB per record).</p>
     <form @submit.prevent="save">

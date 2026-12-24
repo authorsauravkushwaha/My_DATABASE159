@@ -32,6 +32,7 @@ export interface Collection {
   schema: CollectionSchema;
 }
 export interface DataRecord {
+  app_user_id?: string | null;
   id: string;
   data: JsonObject;
   created_at: string;
@@ -62,6 +63,48 @@ export interface RecordQueryResult {
   scanned: number;
   index_used: boolean;
   indexed_fields_used: string[];
+}
+export interface AggregateMetric {
+  op: 'count' | 'sum' | 'avg' | 'min' | 'max';
+  field?: string | null;
+  alias: string;
+}
+export interface AggregateQuery {
+  filters?: QueryFilter[];
+  group_by?: string[];
+  metrics: AggregateMetric[];
+  order_by?: string;
+  sort_dir?: 'asc' | 'desc';
+  limit?: number;
+}
+export interface AggregateRow {
+  group: JsonObject;
+  values: Record<string, number | null>;
+}
+export interface AggregateResult {
+  collection: string;
+  rows: AggregateRow[];
+  matched: number;
+  scanned: number;
+  total_groups: number;
+  returned: number;
+  truncated: boolean;
+  index_used: boolean;
+  indexed_fields_used: string[];
+  elapsed_ms: number;
+}
+export interface QueryExplainResult {
+  collection: string;
+  access_path: 'primary_key_lookup' | 'secondary_index' | 'collection_scan';
+  indexed_fields_used: string[];
+  pushed_filters: QueryFilter[];
+  residual_filters: QueryFilter[];
+  projection: string[] | null;
+  order_by: string[];
+  limit: number;
+  cursor_requested: boolean;
+  scan_limit: number;
+  warnings: string[];
 }
 export interface BatchWriteResult {
   inserted: number;
@@ -144,6 +187,42 @@ export interface ProjectStorageStats {
   collections: CollectionStorageStats[];
   engine?: EngineStorageStats | null;
 }
+/** Project customers, distinct from workspace administrators. */
+export interface ApplicationUser {
+  id: string;
+  project_id: string;
+  email: string;
+  profile: JsonObject;
+  email_verified_at: string | null;
+  disabled_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+export interface ApplicationSession {
+  access_token: string;
+  token_type: 'bearer';
+  expires_in: number;
+  user: ApplicationUser;
+}
+export interface OtpReceipt {
+  challenge_id: string;
+  expires_in: number;
+  message: string;
+}
+export interface ApplicationAuthSettings {
+  enabled: boolean;
+  enabled_collections: string[];
+  total_users: number;
+  verified_users: number;
+  disabled_users: number;
+  owned_records: number;
+  delivery: 'smtp' | 'development_file' | 'unconfigured';
+  otp_ttl_seconds: number;
+  otp_max_attempts: number;
+  resend_cooldown_seconds: number;
+}
+export interface ApplicationUserPage { users: ApplicationUser[]; next_cursor: string | null }
+export interface OwnedRecordPage { records: DataRecord[]; next_cursor: string | null }
 export interface ClientOptions {
   baseUrl?: string;
   token?: string;
@@ -241,6 +320,57 @@ export class KestrelClient {
     return result as T;
   }
 
+  // Admin methods require a workspace session; use a separate client instance
+  // for application tokens. Neither token class can substitute for the other.
+  getApplicationAuth(projectId: string, signal?: AbortSignal) {
+    return this.request<ApplicationAuthSettings>('GET', `/v1/projects/${encodeURIComponent(projectId)}/app-auth`, undefined, signal);
+  }
+  setApplicationAuth(projectId: string, input: { enabled: boolean; enabled_collections: string[] }) {
+    return this.request<ApplicationAuthSettings>('PATCH', `/v1/projects/${encodeURIComponent(projectId)}/app-auth`, input);
+  }
+  listApplicationUsers(projectId: string, options: { limit?: number; after?: string; signal?: AbortSignal } = {}) {
+    const query = new URLSearchParams({ limit: String(options.limit ?? 50) });
+    if (options.after) query.set('after', options.after);
+    return this.request<ApplicationUserPage>('GET', `/v1/projects/${encodeURIComponent(projectId)}/app-users?${query}`, undefined, options.signal);
+  }
+  setApplicationUserDisabled(projectId: string, userId: string, disabled: boolean) {
+    return this.request<ApplicationUser>('PATCH', `/v1/projects/${encodeURIComponent(projectId)}/app-users/${encodeURIComponent(userId)}`, { disabled });
+  }
+  applicationSignup(projectId: string, email: string) {
+    return this.request<OtpReceipt>('POST', `/v1/app/${encodeURIComponent(projectId)}/auth/signup`, { email });
+  }
+  applicationLogin(projectId: string, input: { email: string; password: string }) {
+    return this.request<OtpReceipt>('POST', `/v1/app/${encodeURIComponent(projectId)}/auth/login`, input);
+  }
+  requestApplicationOtp(projectId: string, input: { email: string; purpose: 'signup' | 'password_reset' }) {
+    return this.request<OtpReceipt>('POST', `/v1/app/${encodeURIComponent(projectId)}/auth/otp/request`, input);
+  }
+  verifyApplicationOtp(projectId: string, input: { challenge_id: string; code: string; password?: string; profile?: JsonObject }) {
+    return this.request<ApplicationSession>('POST', `/v1/app/${encodeURIComponent(projectId)}/auth/otp/verify`, input);
+  }
+  getApplicationProfile(projectId: string) {
+    return this.request<ApplicationUser>('GET', `/v1/app/${encodeURIComponent(projectId)}/me`);
+  }
+  updateApplicationProfile(projectId: string, profile: JsonObject) {
+    return this.request<ApplicationUser>('PATCH', `/v1/app/${encodeURIComponent(projectId)}/me`, { profile });
+  }
+  logoutApplication(projectId: string) {
+    return this.request<void>('POST', `/v1/app/${encodeURIComponent(projectId)}/auth/logout`);
+  }
+  listOwnedRecords(projectId: string, collection: string, options: { limit?: number; after?: string; signal?: AbortSignal } = {}) {
+    const query = new URLSearchParams({ limit: String(options.limit ?? 50) });
+    if (options.after) query.set('after', options.after);
+    return this.request<OwnedRecordPage>('GET', `/v1/app/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}?${query}`, undefined, options.signal);
+  }
+  createOwnedRecord(projectId: string, collection: string, data: JsonObject) {
+    return this.request<DataRecord>('POST', `/v1/app/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}`, { data });
+  }
+  updateOwnedRecord(projectId: string, collection: string, recordId: string, data: JsonObject) {
+    return this.request<DataRecord>('PATCH', `/v1/app/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}/${encodeURIComponent(recordId)}`, { data });
+  }
+  deleteOwnedRecord(projectId: string, collection: string, recordId: string) {
+    return this.request<void>('DELETE', `/v1/app/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}/${encodeURIComponent(recordId)}`);
+  }
   register(input: { email: string; password: string; organization_name: string }) {
     return this.request<AuthSession>('POST', '/v1/auth/register', input);
   }
@@ -327,6 +457,20 @@ export class KestrelClient {
       `/v1/projects/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}/query`,
       query,
       signal,
+    );
+  }
+  aggregateRecords(projectId: string, collection: string, query: AggregateQuery, signal?: AbortSignal) {
+    return this.request<AggregateResult>(
+      'POST',
+      `/v1/projects/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}/aggregate`,
+      query, signal,
+    );
+  }
+  explainRecords(projectId: string, collection: string, query: RecordQuery = {}, signal?: AbortSignal) {
+    return this.request<QueryExplainResult>(
+      'POST',
+      `/v1/projects/${encodeURIComponent(projectId)}/data/${encodeURIComponent(collection)}/explain`,
+      query, signal,
     );
   }
   createRecord(projectId: string, collection: string, data: JsonObject) {

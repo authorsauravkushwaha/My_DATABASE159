@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Application identity and unified datasets**: reversible migration `0005` adds project-scoped `app_users`, expiring single-use HMAC-digested `otp_challenges`, explicit project/collection opt-ins, and record ownership with a composite project/user foreign key. Legacy records remain workspace-owned.
+- **Public application API**: verified signup, password-plus-email-OTP login, resend/password recovery, bounded JSON profiles, separate project-audience app JWTs, all-session revocation, and owner-scoped cursor CRUD using existing compression/indexing.
+- **OTP safeguards**: 10-minute expiry, five attempts, SQL-persisted send quotas/cooldown, password lockouts, serialized consumption, TLS-required SMTP, fail-closed delivery configuration, and an explicitly development-only private file mailbox. Validation errors omit credential input values.
+- **Application users dashboard**: pending/verified/disabled customer directory, profile inspection, account suspension/re-enable with revocation, dataset opt-ins, delivery status, and a real isolated signup/OTP/owned-record test flow. Data explorer displays owner IDs.
+- Typed application/admin SDK methods, migration-preservation/concurrency/delivery/security tests, and browser coverage of the complete customer lifecycle. See the [application identity guide](docs/application-identity.md).
+
+- **Collection analytics**: read-only `/aggregate` with count/sum/avg/min/max, up to three scalar grouping fields, sixteen metrics, shared indexed filters, deterministic metric ranking, null/empty semantics, and explicit scan/group/key budgets.
+- **Logical query plans**: read-only `/explain` reports candidate access paths, pushed and residual filters, projection, ordering, and warnings without reading record payloads.
+- **Dashboard Insights**: full-collection analysis, applied-filter context, regrouping, numeric summaries, candidate-scan telemetry, logical-plan details, JSON analysis export, and honest ephemeral-demo support.
+- Typed `aggregateRecords` / `explainRecords` SDK methods, cancellation support, API/demo/component/client tests, and a detailed [analytics guide](docs/analytics.md).
+
+- Checksummed, versioned `MANIFEST.json` for each Go LSM shard, with atomic rename and file/directory fsync publication of the live SSTable set. Existing directories are adopted on first open without changing SSTable or WAL formats.
+- Persisted `SHARDING.json` pins shard count and routing algorithm; incompatible counts, missing/unexpected shard directories, and single/sharded mode mixups fail closed. POSIX sharded roots now hold an exclusive directory lock through close.
+- Recovery regression tests covering compaction publication/checkpoint boundaries, split and empty compaction output, tombstone resurrection, corrupt/missing metadata, legacy adoption, orphan cleanup, and failure recovery.
+- [Storage upgrade and recovery guide](docs/storage-recovery.md) with backup requirements, metadata semantics, and downgrade restrictions.
+
+### Fixed
+
+- Numeric index range predicates now use conservative candidate bounds plus exact residual checks, preventing false negatives/positives from floating-point index rounding around large integers. String `gt` accounts for 512-character index truncation.
+
+- Interrupted compaction can no longer reactivate obsolete SSTables merely because old and new files coexist on disk. Only the manifest's committed live set is read; unreferenced files are cleaned up on recovery.
+- Flush/compaction publication or WAL-checkpoint errors stop further mutations until close/reopen, retaining recovery inputs rather than guessing whether metadata publication succeeded.
+
 ## [0.3.0] - 2026-11-04
 
 ### Added
