@@ -34,3 +34,18 @@ describe('DemoApi project API keys', () => {
     expect(new Date(key.expires_at!).getTime()).toBeGreaterThan(Date.now());
   });
 });
+
+describe('Demo application identity', () => {
+  it('keeps opt-in settings per project without pretending to deliver OTPs or create verified customers', async () => {
+    const demo = new DemoApi();
+    const settings = await demo.getApplicationAuth('demo-commerce');
+    expect(settings.enabled).toBe(false);
+    expect(settings.delivery).toBe('unconfigured');
+    await demo.setApplicationAuth('demo-commerce', { enabled: true, enabled_collections: ['products'] });
+    expect((await demo.getApplicationAuth('demo-commerce')).enabled_collections).toEqual(['products']);
+    expect((await demo.getApplicationAuth('demo-internal')).enabled).toBe(false);
+    expect((await demo.listApplicationUsers('demo-commerce')).users).toEqual([]);
+    await expect(demo.setApplicationUserDisabled('demo-commerce', 'missing', true)).rejects.toMatchObject({ status: 404 });
+    await expect(demo.setApplicationAuth('demo-commerce', { enabled: true, enabled_collections: ['tasks'] })).rejects.toMatchObject({ status: 404 });
+  });
+});

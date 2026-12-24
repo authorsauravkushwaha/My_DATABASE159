@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select, tuple_
+from sqlalchemy import Select, delete, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.compression import SHARD_BUCKETS, encode_record_payload, get_engine_stats
@@ -166,22 +168,34 @@ def _build_index_subquery(collection_id: str, prop_type: str, field: str, op: st
         RecordFieldIndex.field_name == field,
     )
     if prop_type in {"integer", "number"} and isinstance(val, (int, float)) and not isinstance(val, bool):
-        fval = float(val)
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None, True
+        if not math.isfinite(fval):
+            return None, True
+        # Index values are IEEE-754 floats. Inclusive candidate bounds plus
+        # exact residual checks retain integers that round to the same float.
         col = RecordFieldIndex.num_value
         if op == "eq":
-            return base.where(RecordFieldIndex.value_type == "number", col == fval), False
+            return base.where(RecordFieldIndex.value_type == "number", col == fval), True
         if op == "gt":
-            return base.where(RecordFieldIndex.value_type == "number", col > fval), False
+            return base.where(RecordFieldIndex.value_type == "number", col >= fval), True
         if op == "gte":
-            return base.where(RecordFieldIndex.value_type == "number", col >= fval), False
+            return base.where(RecordFieldIndex.value_type == "number", col >= fval), True
         if op == "lt":
-            return base.where(RecordFieldIndex.value_type == "number", col < fval), False
+            return base.where(RecordFieldIndex.value_type == "number", col <= fval), True
         if op == "lte":
-            return base.where(RecordFieldIndex.value_type == "number", col <= fval), False
+            return base.where(RecordFieldIndex.value_type == "number", col <= fval), True
     elif prop_type in {"integer", "number"} and op == "in" and isinstance(val, list):
-        nums = [float(x) for x in val if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        try:
+            nums = [float(x) for x in val if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        except OverflowError:
+            return None, True
+        if any(not math.isfinite(x) for x in nums):
+            return None, True
         if nums and len(nums) == len(val):
-            return base.where(RecordFieldIndex.value_type == "number", RecordFieldIndex.num_value.in_(nums)), False
+            return base.where(RecordFieldIndex.value_type == "number", RecordFieldIndex.num_value.in_(nums)), True
     elif prop_type == "boolean" and isinstance(val, bool) and op == "eq":
         return base.where(RecordFieldIndex.value_type == "boolean", RecordFieldIndex.bool_value == val), False
     elif prop_type == "string" and isinstance(val, str) and len(val) <= MAX_STR_INDEX_LEN:
@@ -190,7 +204,8 @@ def _build_index_subquery(collection_id: str, prop_type: str, field: str, op: st
         if op == "eq":
             return base.where(RecordFieldIndex.value_type == "string", scol == val), needs_post_check
         if op == "gt":
-            return base.where(RecordFieldIndex.value_type == "string", scol > val), True
+            # A longer value can share the 512-character indexed prefix.
+            return base.where(RecordFieldIndex.value_type == "string", scol >= val), True
         if op == "gte":
             return base.where(RecordFieldIndex.value_type == "string", scol >= val), needs_post_check
         if op == "lt":
@@ -271,16 +286,28 @@ def resolve_anchor(session: Session, project_id: str, collection_id: str, after_
     return (anchor.created_at, anchor.id)
 
 
-def execute_collection_query(
-    session: Session,
+@dataclass
+class CollectionQueryPlan:
+    statement: Select
+    indexed_fields: list[str]
+    residual_filters: list[dict[str, Any]]
+    pushed_filters: list[dict[str, Any]]
+    primary_key_used: bool
+
+    @property
+    def access_path(self) -> str:
+        if self.primary_key_used:
+            return "primary_key_lookup"
+        return "secondary_index" if self.indexed_fields else "collection_scan"
+
+
+def plan_collection_query(
     project: Project,
     collection: Collection,
     filters: list[dict[str, Any]],
-    sort_dir: str,
-    select_fields: list[str] | None,
-    limit: int,
-    after: str | None,
-) -> dict[str, Any]:
+    select_fields: list[str] | None = None,
+) -> CollectionQueryPlan:
+    """Logical planner shared by record queries, EXPLAIN, and aggregation."""
     properties = collection.schema_json.get("properties", {})
     indexed_fields = set(get_indexed_fields(collection))
 
@@ -299,6 +326,8 @@ def execute_collection_query(
         Record.collection_id == collection.id,
     )
 
+    primary_key_used = False
+    pushed_filters: list[dict[str, Any]] = []
     used_indexed_fields: list[str] = []
     residual_filters: list[dict[str, Any]] = []
 
@@ -306,18 +335,39 @@ def execute_collection_query(
         fname, op, val = flt["field"], flt["op"], flt["value"]
         if fname == "id" and op == "eq" and isinstance(val, str):
             base_stmt = base_stmt.where(Record.id == val)
+            primary_key_used = True
+            pushed_filters.append(flt)
             continue
         if fname in indexed_fields:
             prop_type = properties[fname]["type"]
             subq, needs_residual = _build_index_subquery(collection.id, prop_type, fname, op, val)
             if subq is not None:
                 base_stmt = base_stmt.where(Record.id.in_(subq))
+                pushed_filters.append(flt)
                 if fname not in used_indexed_fields:
                     used_indexed_fields.append(fname)
                 if needs_residual:
                     residual_filters.append(flt)
                 continue
         residual_filters.append(flt)
+
+    return CollectionQueryPlan(base_stmt, used_indexed_fields, residual_filters, pushed_filters, primary_key_used)
+
+
+def execute_collection_query(
+    session: Session,
+    project: Project,
+    collection: Collection,
+    filters: list[dict[str, Any]],
+    sort_dir: str,
+    select_fields: list[str] | None,
+    limit: int,
+    after: str | None,
+) -> dict[str, Any]:
+    plan = plan_collection_query(project, collection, filters, select_fields)
+    base_stmt = plan.statement
+    used_indexed_fields = plan.indexed_fields
+    residual_filters = plan.residual_filters
 
     cursor_anchor = resolve_anchor(session, project.id, collection.id, after) if after else None
     descending = sort_dir == "desc"
@@ -355,6 +405,7 @@ def execute_collection_query(
             matched_records.append(
                 {
                     "id": rec.id,
+                    "app_user_id": rec.app_user_id,
                     "data": projected,
                     "created_at": rec.created_at,
                     "updated_at": rec.updated_at,
@@ -400,6 +451,7 @@ def stream_collection_ndjson(session: Session, project_id: str, collection_id: s
         for rec in rows:
             doc = {
                 "id": rec.id,
+                "app_user_id": rec.app_user_id,
                 "data": rec.data,
                 "created_at": rec.created_at.isoformat() if rec.created_at else None,
                 "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,

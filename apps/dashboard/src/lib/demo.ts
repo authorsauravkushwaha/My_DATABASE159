@@ -1,4 +1,10 @@
 import type {
+  ApplicationAuthSettings,
+  ApplicationUserPage,
+  ApplicationUser,
+  AggregateQuery,
+  AggregateResult,
+  QueryExplainResult,
   ApiKeyCreateInput,
   ApiKeySummary,
   AuthSession,
@@ -9,7 +15,6 @@ import type {
   CreatedApiKey,
   DataRecord,
   IndexResult,
-  Json,
   JsonObject,
   PageOptions,
   Project,
@@ -18,6 +23,7 @@ import type {
   RecordQueryResult,
 } from '@kestrel/client';
 import { ApiError } from '@kestrel/client';
+import { matchesFilter, summarizeDemoRecords, validateFilters } from './analytics';
 
 function estimateStoredBytes(rawBytes: number, text: string): number {
   if (rawBytes < 96) return rawBytes;
@@ -28,31 +34,27 @@ function estimateStoredBytes(rawBytes: number, text: string): number {
   return Math.max(24, Math.round(rawBytes * entropyFactor));
 }
 
-function matchesFilter(record: DataRecord, field: string, op: string, expected: Json): boolean {
-  const actual: Json | undefined = field === 'id' ? record.id : record.data[field];
-  if (actual === undefined) return false;
-  if (op === 'eq') return actual === expected;
-  if (op === 'neq') return actual !== expected;
-  if (op === 'in') return Array.isArray(expected) && expected.includes(actual);
-  if (op === 'contains') return typeof actual === 'string' && typeof expected === 'string' && actual.toLowerCase().includes(expected.toLowerCase());
-  if (op === 'prefix') return typeof actual === 'string' && typeof expected === 'string' && actual.startsWith(expected);
-  if (typeof actual === 'number' && typeof expected === 'number') {
-    if (op === 'gt') return actual > expected;
-    if (op === 'gte') return actual >= expected;
-    if (op === 'lt') return actual < expected;
-    if (op === 'lte') return actual <= expected;
-  }
-  if (typeof actual === 'string' && typeof expected === 'string') {
-    if (op === 'gt') return actual > expected;
-    if (op === 'gte') return actual >= expected;
-    if (op === 'lt') return actual < expected;
-    if (op === 'lte') return actual <= expected;
-  }
-  return false;
-}
-
 /** Explicit, ephemeral demo. No network requests and no claim of server persistence. */
 export class DemoApi {
+  private appAuth = new Map<string, { enabled: boolean; enabled_collections: string[] }>();
+  async getApplicationAuth(projectId: string, signal?: AbortSignal): Promise<ApplicationAuthSettings> {
+    signal?.throwIfAborted(); this.findProject(projectId);
+    return { ...(this.appAuth.get(projectId) ?? { enabled: false, enabled_collections: [] }), total_users: 0, verified_users: 0,
+      disabled_users: 0, owned_records: 0, delivery: 'unconfigured', otp_ttl_seconds: 600, otp_max_attempts: 5, resend_cooldown_seconds: 60 };
+  }
+  async setApplicationAuth(projectId: string, input: { enabled: boolean; enabled_collections: string[] }): Promise<ApplicationAuthSettings> {
+    this.findProject(projectId);
+    for (const name of input.enabled_collections) this.findCollection(projectId, name);
+    this.appAuth.set(projectId, structuredClone(input));
+    return this.getApplicationAuth(projectId);
+  }
+  async listApplicationUsers(projectId: string, options: { limit?: number; after?: string; signal?: AbortSignal } = {}): Promise<ApplicationUserPage> {
+    options.signal?.throwIfAborted(); this.findProject(projectId);
+    return { users: [], next_cursor: null };
+  }
+  async setApplicationUserDisabled(_projectId: string, _userId: string, _disabled: boolean): Promise<ApplicationUser> {
+    throw new ApiError(404, 'No real application users are created in the ephemeral demo');
+  }
   private projects: Project[] = [
     { id: 'demo-commerce', organization_id: 'demo-org', name: 'Commerce', slug: 'commerce', api_enabled: true, created_at: '2026-10-24T09:00:00Z' },
     { id: 'demo-internal', organization_id: 'demo-org', name: 'Internal tools', slug: 'internal-tools', api_enabled: true, created_at: '2026-10-28T09:00:00Z' },
@@ -301,6 +303,24 @@ export class DemoApi {
       indexed_fields_used: usedIndexes,
     };
   }
+  async aggregateRecords(project: string, name: string, query: AggregateQuery, signal?: AbortSignal): Promise<AggregateResult> {
+    signal?.throwIfAborted();
+    const c = this.findCollection(project, name);
+    return structuredClone(summarizeDemoRecords(c, this.records[c.id] ?? [], query));
+  }
+  async explainRecords(project: string, name: string, query: RecordQuery = {}, signal?: AbortSignal): Promise<QueryExplainResult> {
+    signal?.throwIfAborted();
+    const c = this.findCollection(project, name);
+    validateFilters(c, query.filters ?? []);
+    if (query.select?.some((field) => !Object.hasOwn(c.schema.properties, field))) throw new ApiError(422, 'Unknown projected field');
+    return {
+      collection: name, access_path: 'collection_scan', indexed_fields_used: [], pushed_filters: [],
+      residual_filters: structuredClone(query.filters ?? []), projection: query.select ?? null,
+      order_by: [`created_at ${query.sort_dir ?? 'asc'}`, `id ${query.sort_dir ?? 'asc'}`],
+      limit: query.limit ?? 100, cursor_requested: !!query.after, scan_limit: 100_000,
+      warnings: ['Demo runs an in-memory scan, not a real B-tree query. Connect to the API for the actual logical plan.'],
+    };
+  }
   private validate(c: Collection, data: JsonObject) {
     for (const field of c.schema.required) if (!(field in data)) throw new ApiError(422, `Missing required field: ${field}`);
     for (const [key, value] of Object.entries(data)) {
@@ -390,7 +410,13 @@ export type WorkspaceApi = Pick<
   | 'deleteIndex'
   | 'compactCollection'
   | 'listRecords'
+  | 'getApplicationAuth'
+  | 'setApplicationAuth'
+  | 'listApplicationUsers'
+  | 'setApplicationUserDisabled'
   | 'queryRecords'
+  | 'aggregateRecords'
+  | 'explainRecords'
   | 'createRecord'
   | 'batchCreateRecords'
   | 'importRecordsNdjson'

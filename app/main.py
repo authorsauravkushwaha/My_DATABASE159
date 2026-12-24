@@ -7,11 +7,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import func, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.analytics import aggregate_collection, explain_collection_query
+from app.application_auth import router as application_router
 from app.compression import MAX_RECORD_BYTES, purge_engine_namespace
 from app.db import Base, engine, get_session
 from app.metrics import get_registry, reset_registry
@@ -36,6 +40,8 @@ from app.query_engine import (
     sync_record_indexes,
 )
 from app.schemas import (
+    AggregateRequest,
+    AggregateResponse,
     ApiKeyCreate,
     ApiKeyCreatedResponse,
     ApiKeyResponse,
@@ -52,6 +58,7 @@ from app.schemas import (
     ProjectResponse,
     ProjectStorageResponse,
     ProjectUpdate,
+    QueryExplainResponse,
     RecordCreate,
     RecordQueryRequest,
     RecordQueryResponse,
@@ -86,6 +93,9 @@ API_VERSION = "0.3.0"
 reset_registry(version=API_VERSION)  # label the process registry with this app's version
 
 OPENAPI_TAGS = [
+    {"name": "application-auth", "description": "Project-scoped customer signup, email OTP verification, login, reset, profiles, and session revocation. Separate from workspace authentication."},
+    {"name": "application-data", "description": "Owner-scoped application records. Requires a verified application JWT and explicit collection opt-in."},
+    {"name": "application-admin", "description": "Workspace owner/admin controls for application signup, dataset access, and customer accounts. Never returns credential digests."},
     {"name": "authentication", "description": "Account registration and session login."},
     {"name": "projects", "description": "Organization-scoped projects, storage telemetry, and settings."},
     {"name": "collections", "description": "Closed collection schemas and online secondary B-tree indexes."},
@@ -631,6 +641,34 @@ def export_records_ndjson(
     )
 
 
+@app.post("/v1/projects/{project_id}/data/{collection_name}/aggregate", response_model=AggregateResponse, tags=["data"])
+def aggregate_records(
+    project_id: str,
+    collection_name: str,
+    body: AggregateRequest,
+    user: Principal = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    project = get_authorized_project(project_id, user, session)
+    require_api_enabled(project)
+    collection = get_collection(project, collection_name, session)
+    return aggregate_collection(session, project, collection, body)
+
+
+@app.post("/v1/projects/{project_id}/data/{collection_name}/explain", response_model=QueryExplainResponse, tags=["data"])
+def explain_records(
+    project_id: str,
+    collection_name: str,
+    body: RecordQueryRequest,
+    user: Principal = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    project = get_authorized_project(project_id, user, session)
+    require_api_enabled(project)
+    collection = get_collection(project, collection_name, session)
+    return explain_collection_query(project, collection, body)
+
+
 @app.post("/v1/projects/{project_id}/data/{collection_name}/query", response_model=RecordQueryResponse, tags=["data"])
 def query_records(
     project_id: str,
@@ -740,3 +778,18 @@ def collection_access(project_id: str, collection_id: str, write: bool = False, 
     if collection is None:
         raise HTTPException(status_code=404, detail="Collection not found")
     return DataAccessResponse(project_id=project.id, collection_id=collection.id, name=collection.name, schema=collection.schema_json)
+
+
+# Application customers use a separate token class and owner-scoped data routes.
+app.include_router(application_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def redact_application_validation(request: Request, exc: RequestValidationError):
+    # Pydantic normally echoes rejected inputs, including passwords/codes. Keep
+    # useful field locations/messages but never reflect application credentials.
+    if request.url.path.startswith("/v1/app/"):
+        return JSONResponse(status_code=422, content={"detail": [
+            {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]} for error in exc.errors()
+        ]})
+    return await request_validation_exception_handler(request, exc)

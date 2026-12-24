@@ -39,3 +39,11 @@ This threat model covers the repository as shipped: the FastAPI control & data p
 - Access tokens cannot be individually revoked before their 15-minute expiry unless `JWT_SECRET` is rotated.
 - `GET /metrics` is unauthenticated unless `METRICS_TOKEN` is set; it exposes request counts and latency by normalized path, which can reveal traffic shape but never payloads or credentials.
 - Encrypted disks, TLS termination, and scheduled off-host backups must be supplied by the deployment environment.
+
+## Application identity boundary
+
+Application customers are not workspace principals. Project-audience `app_access` JWTs, current account state/session-version checks, opt-in collections, and project/collection/owner predicates isolate public user data. A composite project/user FK reinforces owner integrity. OTPs are six-digit random codes with keyed digests, expiry, persistent attempts/send quotas, per-account serialization, and strict IP auth rate limiting. Passwords are set only after mailbox verification and use the existing PBKDF2 policy.
+
+SMTP requires TLS and is fail-closed. Development file delivery is explicitly opt-in, forbidden outside development, private on disk, and never exposed by HTTP. Application validation errors omit echoed credential inputs. Backups and the local test mailbox can still contain sensitive data. Protect secrets and do not log request bodies.
+
+Email OTP is not phishing-resistant authentication. Distributed abuse protection, CAPTCHA, durable mail delivery queues, provider monitoring, automated retention/deletion, PostgreSQL concurrency/load coverage, and independent security review remain production gates. Workspace registration/login does not gain MFA from this feature. See [the identity guide](../docs/application-identity.md).

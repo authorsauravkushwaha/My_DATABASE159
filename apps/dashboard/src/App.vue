@@ -11,6 +11,7 @@ const navigation = [
   { path: '/projects', label: 'Projects', icon: 'folder' },
   { path: '/collections', label: 'Collections', icon: 'database' },
   { path: '/records', label: 'Data explorer', icon: 'table' },
+  { path: '/application-users', label: 'Application users', icon: 'shield' },
 ];
 watch(() => route.path, () => { mobileOpen.value = false; });
 onMounted(checkHealth);

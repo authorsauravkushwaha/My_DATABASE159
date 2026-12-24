@@ -107,6 +107,7 @@ type LSMStore struct {
 	runs        []*SSTable // runs[0] is the newest run
 	nextID      uint64
 	closed      bool
+	recoveryErr error // uncertain metadata/checkpoint outcome; reject writes until reopened
 	bloomChecks atomic.Uint64
 	bloomSkips  atomic.Uint64
 	compactions atomic.Uint64
@@ -125,6 +126,10 @@ func OpenWithOptions(dir string, opts Options) (*LSMStore, error) {
 	}
 	dlock, err := acquireDirLock(dir)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSingleLayout(dir); err != nil {
+		_ = dlock.release()
 		return nil, err
 	}
 	cleanTempFiles(dir)
@@ -189,43 +194,6 @@ func syncDir(path string) error {
 	return dir.Sync()
 }
 
-func loadRuns(dir string, cache *blockCache, bloomChecks, bloomSkips *atomic.Uint64) ([]*SSTable, uint64, error) {
-	dirEntries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, 0, err
-	}
-	var paths []string
-	var nextID uint64
-	for _, e := range dirEntries {
-		name := e.Name()
-		if len(name) < 12 || name[:4] != "sst-" || name[len(name)-4:] != ".sst" {
-			continue
-		}
-		var id uint64
-		if _, err := fmt.Sscanf(name[4:len(name)-4], "%016d", &id); err != nil {
-			continue
-		}
-		if id >= nextID {
-			nextID = id + 1
-		}
-		paths = append(paths, filepath.Join(dir, name))
-	}
-	sort.Strings(paths) // oldest first
-	runs := make([]*SSTable, 0, len(paths))
-	for _, p := range paths {
-		run, err := openSSTableWithCache(p, cache, bloomChecks, bloomSkips)
-		if err != nil {
-			return nil, 0, err
-		}
-		runs = append(runs, run)
-	}
-	// runs[0] must be newest: reverse so newest runs lead the slice.
-	for i, j := 0, len(runs)-1; i < j; i, j = i+1, j-1 {
-		runs[i], runs[j] = runs[j], runs[i]
-	}
-	return runs, nextID, nil
-}
-
 func validateKV(key, value []byte, isDelete bool) error {
 	if len(key) == 0 || len(key) > 4096 {
 		return errors.New("key must be 1–4096 bytes")
@@ -246,6 +214,9 @@ func (s *LSMStore) Set(key, value []byte) error {
 	if s.closed {
 		return errors.New("store is closed")
 	}
+	if s.recoveryErr != nil {
+		return s.recoveryErr
+	}
 	if err := s.wal.Append(walSetOp, string(key), value); err != nil {
 		return err
 	}
@@ -262,6 +233,9 @@ func (s *LSMStore) Delete(key []byte) error {
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("store is closed")
+	}
+	if s.recoveryErr != nil {
+		return s.recoveryErr
 	}
 	if err := s.wal.Append(walDelOp, string(key), nil); err != nil {
 		return err
@@ -292,6 +266,9 @@ func (s *LSMStore) WriteBatch(ops []BatchOp) error {
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("store is closed")
+	}
+	if s.recoveryErr != nil {
+		return s.recoveryErr
 	}
 	if err := s.wal.AppendBatch(walEntries); err != nil {
 		return err
@@ -432,6 +409,9 @@ func (s *LSMStore) ScanAfter(prefix, after string, limit int) ([]KVPair, error) 
 // flushLocked writes the memtable to a new compressed KSS2 SSTable run, then
 // truncates the WAL. Callers must hold s.mu.
 func (s *LSMStore) flushLocked() error {
+	if s.recoveryErr != nil {
+		return s.recoveryErr
+	}
 	snapshot := s.mem.Snapshot()
 	if len(snapshot) == 0 {
 		return nil
@@ -445,12 +425,7 @@ func (s *LSMStore) flushLocked() error {
 	if err != nil {
 		return err
 	}
-	s.runs = append([]*SSTable{run}, s.runs...)
-	if err := s.wal.Truncate(); err != nil {
-		return err
-	}
-	s.mem.Reset()
-	return nil
+	return s.installRunsLocked(append([]*SSTable{run}, s.runs...))
 }
 
 // Compact streams all SSTable runs and the memtable through a constant-memory
@@ -466,6 +441,9 @@ func (s *LSMStore) Compact() error {
 }
 
 func (s *LSMStore) compactLocked() error {
+	if s.recoveryErr != nil {
+		return s.recoveryErr
+	}
 	iters := make([]kvIterator, 0, 1+len(s.runs))
 	iters = append(iters, newSliceIterator(s.mem.SortedRange("", "", true)))
 	for _, run := range s.runs {
@@ -549,6 +527,12 @@ func (s *LSMStore) compactLocked() error {
 	}
 
 	oldRuns := s.runs
+	// Publish the complete live set before retiring any input. Preserve outputs
+	// on publication errors: rename may have succeeded before directory fsync.
+	if err := s.installRunsLocked(newRuns); err != nil {
+		return err
+	}
+	s.compactions.Add(1)
 	for _, old := range oldRuns {
 		if s.cache != nil {
 			s.cache.evictFile(old.path)
@@ -557,16 +541,7 @@ func (s *LSMStore) compactLocked() error {
 			return err
 		}
 	}
-	s.runs = newRuns
-	if err := syncDir(s.dir); err != nil {
-		return err
-	}
-	if err := s.wal.Truncate(); err != nil {
-		return err
-	}
-	s.mem.Reset()
-	s.compactions.Add(1)
-	return nil
+	return syncDir(s.dir)
 }
 
 // Stats returns live storage capacity, compression ratio, Bloom filter, and
@@ -638,6 +613,7 @@ func (s *LSMStore) Close() error {
 // collection prefix so per-collection scans hit a single shard.
 type ShardedStore struct {
 	shards []*LSMStore
+	lock   *dirLock
 }
 
 // OpenSharded opens numShards independent LSM shards inside dir.
@@ -646,6 +622,14 @@ func OpenSharded(dir string, numShards int, opts Options) (*ShardedStore, error)
 		return nil, errors.New("numShards must be between 1 and 64")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	rootLock, err := acquireDirLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := prepareShardLayout(dir, numShards); err != nil {
+		_ = rootLock.release()
 		return nil, err
 	}
 	perShardOpts := normalizeOptions(opts)
@@ -663,11 +647,12 @@ func OpenSharded(dir string, numShards int, opts Options) (*ShardedStore, error)
 			for _, openSt := range shards {
 				_ = openSt.Close()
 			}
+			_ = rootLock.release()
 			return nil, err
 		}
 		shards = append(shards, st)
 	}
-	return &ShardedStore{shards: shards}, nil
+	return &ShardedStore{shards: shards, lock: rootLock}, nil
 }
 
 // routingPrefix extracts "p:<proj>:c:<coll>:" when present so all records of a
@@ -820,6 +805,9 @@ func (ss *ShardedStore) Close() error {
 		if err := st.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if err := ss.lock.release(); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }

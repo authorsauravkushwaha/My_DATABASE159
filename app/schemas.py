@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 FilterOperator = Literal["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "prefix"]
 
@@ -92,6 +92,7 @@ class RecordUpdate(BaseModel):
 
 
 class RecordResponse(BaseModel):
+    app_user_id: str | None = None
     id: str
     data: dict[str, Any]
     created_at: Any
@@ -231,3 +232,71 @@ class ApiKeyCreatedResponse(ApiKeyResponse):
     """Created key metadata plus the one-time full secret. ``api_key`` is never retrievable again."""
 
     api_key: str
+
+
+class AggregateMetric(BaseModel):
+    op: Literal["count", "sum", "avg", "min", "max"]
+    field: str | None = Field(default=None, min_length=1, max_length=63)
+    alias: str = Field(min_length=1, max_length=63, pattern=r"^[a-z][a-z0-9_]*$")
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def require_numeric_field(self):
+        if self.op != "count" and self.field is None:
+            raise ValueError(f"{self.op} requires a field")
+        return self
+
+
+class AggregateRequest(BaseModel):
+    filters: list[QueryFilter] = Field(default_factory=list, max_length=16)
+    group_by: list[str] = Field(default_factory=list, max_length=3)
+    metrics: list[AggregateMetric] = Field(min_length=1, max_length=16)
+    order_by: str | None = Field(default=None, max_length=63)
+    sort_dir: Literal["asc", "desc"] = "desc"
+    limit: int = Field(default=100, ge=1, le=1000)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def unique_fields_and_aliases(self):
+        aliases = [metric.alias for metric in self.metrics]
+        if len(aliases) != len(set(aliases)):
+            raise ValueError("Metric aliases must be unique")
+        if len(self.group_by) != len(set(self.group_by)):
+            raise ValueError("Group-by fields must be unique")
+        if self.order_by is not None and self.order_by not in aliases:
+            raise ValueError("order_by must name a metric alias")
+        return self
+
+
+class AggregateRow(BaseModel):
+    group: dict[str, Any]
+    values: dict[str, int | float | None]
+
+
+class AggregateResponse(BaseModel):
+    collection: str
+    rows: list[AggregateRow]
+    matched: int
+    scanned: int
+    total_groups: int
+    returned: int
+    truncated: bool
+    index_used: bool
+    indexed_fields_used: list[str]
+    elapsed_ms: float
+
+
+class QueryExplainResponse(BaseModel):
+    collection: str
+    access_path: Literal["primary_key_lookup", "secondary_index", "collection_scan"]
+    indexed_fields_used: list[str]
+    pushed_filters: list[QueryFilter]
+    residual_filters: list[QueryFilter]
+    projection: list[str] | None
+    order_by: list[str]
+    limit: int
+    cursor_requested: bool
+    scan_limit: int
+    warnings: list[str]

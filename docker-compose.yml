@@ -28,11 +28,19 @@ services:
   api:
     build: .
     environment:
-      APP_ENV: development
+      APP_ENV: ${APP_ENV:-production}
       AUTO_CREATE_SCHEMA: "false"
       DATABASE_URL: postgresql+psycopg://kestrel:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/kestrel
       JWT_SECRET: ${JWT_SECRET:?Run bash scripts/setup.sh first}
       STORAGE_ENGINE_ADDR: storage:9100
+      OTP_DELIVERY: ${OTP_DELIVERY:-smtp}
+      OTP_SECRET: ${OTP_SECRET:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_SSL: ${SMTP_SSL:-false}
     depends_on:
       migrate:
         condition: service_completed_successfully

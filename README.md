@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 - **`app/` — FastAPI Control & High-Capacity Data Plane**: Manages users, organizations, memberships, projects, collection schemas, `KZ1`-compressed records, online secondary B-tree indexes, predicate-pushdown `/query`, `/batch`, streaming NDJSON `/import` & `/export`, `/compact`, `/storage` telemetry, project-scoped API keys, per-client fixed-window rate limiting, and Prometheus metrics. Supports PostgreSQL 16 and tuned WAL-mode SQLite.
-- **`engine/` — Sharded Go LSM Storage Engine**: Multi-shard LSM-tree (`ShardedStore`) featuring binary batch CRC32 WAL, exclusive directory `flock`, `KSS2` Zlib block-compressed SSTables with per-block CRC32 checksums, Kirsch-Mitzenmacher Bloom filters, shared LRU block cache, and streaming k-way merge compaction (~8 MiB target SSTable splits).
+- **`engine/` — Sharded Go LSM Storage Engine**: Multi-shard LSM-tree (`ShardedStore`) featuring binary batch CRC32 WAL, exclusive directory `flock`, `KSS2` Zlib block-compressed SSTables with per-block CRC32 checksums, Kirsch-Mitzenmacher Bloom filters, shared LRU block cache, streaming k-way merge compaction, atomic checksummed live-run manifests, and persisted shard-layout validation.
 - **`gateway/` — Pooled Go HTTP Data Gateway**: Authorizes bearer tokens (sessions or API keys) through FastAPI (`/internal/v1/gateway/authorize`) and serves single-record CRUD, 5,000-op `/batch`, collection `DELETE` prefix purge, `/compact`, and `/v1/stats/{project}/{collection}` over a 16-connection auto-reconnecting TCP pool.
 - **`packages/client/` — `@kestrel/client`**: Zero-dependency TypeScript SDK supporting single & batch CRUD, B-tree indexed queries, cursor pagination, streaming NDJSON import/export, index management, API-key lifecycle, compaction, and storage telemetry.
 - **`apps/dashboard/` — Vue 3 Workspace**: Calm interface for managing projects, 128-field schemas, online B-tree indexes, bulk batch/NDJSON ingestion, server-side indexed queries, API keys with one-time secret display, and real-time compression density metrics.
@@ -59,8 +59,9 @@ flowchart LR
 The Go engine is experimental; do not rely on it as the sole copy of critical data. Keep tested backups. In particular:
 
 - A batch is atomic within one shard, but a batch spanning shards can partially commit if a shard fails. Gateway collection batches route to one shard; arbitrary engine-level batches may not.
-- Keep the configured shard count unchanged when reopening an existing engine directory. Changing it alters key routing and can make existing data inaccessible; there is currently no resharding procedure.
-- Compaction does not yet use an atomic manifest. An interruption during compaction can leave old and new SSTables together, potentially resurrecting deleted records on recovery. Replication and point-in-time recovery are not yet implemented.
+- The shard count and routing algorithm are pinned in checksummed `SHARDING.json` metadata. Reopening with a different count, a missing shard, or the wrong single/sharded store mode is rejected; online resharding is not implemented.
+- Flush and compaction publish their live SSTable set through an atomic, checksummed `MANIFEST.json` before checkpointing the WAL or deleting old files. Recovery ignores unpublished/superseded files, preventing tombstone resurrection after interrupted compaction. This relies on a filesystem honoring atomic rename and file/directory `fsync`; it is not replication or point-in-time recovery.
+- Existing engine directories are adopted automatically on first open. **Back up the complete stopped engine directory before upgrading. Never delete the metadata files to bypass errors or run an older engine against an upgraded directory.** See [storage recovery and upgrades](docs/storage-recovery.md).
 
 ## Quickstart with Docker Compose
 
@@ -88,9 +89,15 @@ bash scripts/dev.sh
 
 | Endpoint | Description |
 | --- | --- |
+| `POST /v1/app/{id}/auth/signup` · `/auth/login` · `/auth/otp/verify` | Project customer signup and password-plus-email-OTP login, separate from administrator sessions. |
+| `POST /v1/app/{id}/auth/otp/request` · `/auth/logout` | Signup resend/password recovery and all-session revocation. |
+| `GET/PATCH /v1/app/{id}/me` · `/data/{collection}` | Application profile and owner-scoped collection CRUD. |
+| `GET/PATCH /v1/projects/{id}/app-auth` · `GET /app-users` | Owner/admin settings, delivery status, customer directory, and account disabling. |
 | `POST /v1/projects/{id}/data/{collection}/batch` | Atomic compressed batch insert of up to **5,000 records** (16 MiB max). |
 | `POST /v1/projects/{id}/data/{collection}/import` | Bulk ingest newline-delimited JSON (`application/x-ndjson`). |
 | `GET /v1/projects/{id}/data/{collection}/export` | Constant-memory streaming NDJSON export of an entire collection. |
+| `POST /v1/projects/{id}/data/{collection}/aggregate` | Bounded count/sum/avg/min/max analytics with up to 3 group-by fields, indexed filters, deterministic ranking, and explicit resource-limit errors. |
+| `POST /v1/projects/{id}/data/{collection}/explain` | Read-only logical query plan: candidate access path, index pushdowns, residual checks, projection, and scan budget. |
 | `POST /v1/projects/{id}/data/{collection}/query` | Predicate-pushdown query (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `contains`, `prefix`) with B-tree index acceleration and `after` cursor. |
 | `POST /v1/projects/{id}/collections/{collection}/indexes` | Online creation & backfill of a secondary B-tree scalar field index. |
 | `POST /v1/projects/{id}/collections/{collection}/compact` | Re-compress uncompressed records and return updated storage savings. |
@@ -99,6 +106,23 @@ bash scripts/dev.sh
 | `GET /metrics` | Prometheus text metrics: request counters, latency histograms, build info (optionally gated by `METRICS_TOKEN`). |
 
 Authentication accepts either a 15-minute session JWT or a project-scoped `klr_…` API key. Two fixed-window rate limiters ship in-process — a strict per-IP window on `/v1/auth/*` (default 20/min) and a global window (default 1200/min), tunable via `RATE_LIMIT_*` environment variables.
+
+## Signup, email OTP, profiles, and user-owned datasets
+
+Open **Application users** to manage your application's customers alongside its datasets. Application identities are project-scoped and separate from workspace administrators. Signup requires email verification; login requires a password and fresh email OTP. Password reset, bounded JSON profiles, account disabling, and session revocation are included.
+
+- `app_users` and `otp_challenges` live beside project collections and compressed records in the same PostgreSQL/SQLite database.
+- Record ownership is linked by `app_user_id` and a composite project/user foreign key. Public users can only read/write their own records in explicitly opted-in collections. Existing workspace datasets remain private.
+- The dashboard shows pending/verified/disabled customers, owned-record counts, delivery status, and a real signup → OTP → user-data test flow. Data explorer shows each record's owner.
+- OTP codes expire in 10 minutes, allow five attempts, and have persistent per-account resend quotas. Passwords use PBKDF2 hashing; production codes use keyed digests and are never returned by the API.
+
+**Setup:** run `alembic upgrade head` for migration **0004**, configure SMTP, and enable project authentication plus selected collections in **Application users**. Without delivery configuration the OTP API fails closed. For local-only testing explicitly use `APP_ENV=development` and `OTP_DELIVERY=file`; codes go to the private, ignored `.kestrel/otp-outbox.ndjson` mailbox.
+
+See [application identity setup, endpoint reference, SDK examples, and security boundaries](docs/application-identity.md). This does not add SMS OTP or automatically replicate identity into the experimental Go engine.
+
+## Collection Insights
+
+Open **Data explorer → Insights** to analyze a full collection (or its active server-query filter), group records by a scalar field, and calculate count, sum, average, minimum, and maximum. Inspect the logical candidate-filter plan and export the returned analysis with its metadata. The API and TypeScript SDK support up to three grouping fields and sixteen metrics. Safety budgets fail explicitly rather than silently returning partial totals. See the [analytics and query-plan guide](docs/analytics.md) for examples, limits, precision, and isolation semantics.
 
 ## Verification
 

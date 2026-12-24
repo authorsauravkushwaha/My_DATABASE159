@@ -28,7 +28,7 @@ def _env_flag(name: str, default: str = "false") -> bool:
 
 
 def _route_limit(path: str, default_limit: int) -> tuple[int, str]:
-    if path.startswith("/v1/projects/") and "/data/" in path:
+    if path.startswith(("/v1/projects/", "/v1/app/")) and "/data/" in path:
         if path.endswith("/batch") or path.endswith("/import"):
             return BULK_ROUTE_MAX_BYTES, "16 MiB"
         return DATA_ROUTE_MAX_BYTES, "1 MiB"
@@ -145,7 +145,7 @@ class RateLimitMiddleware:
         if path in RATE_LIMIT_EXEMPT_PATHS:
             return await self.app(scope, receive, send)
 
-        bucket = "auth" if path.startswith(AUTH_RATE_LIMIT_PREFIX) else "global"
+        bucket = "auth" if (path.startswith(AUTH_RATE_LIMIT_PREFIX) or (path.startswith("/v1/app/") and "/auth/" in path)) else "global"
         limit = self.auth_limit if bucket == "auth" else self.limit
         window = self.auth_window if bucket == "auth" else self.window
         allowed, remaining, retry_after = self._consume(bucket, self._client_key(scope), limit, window)

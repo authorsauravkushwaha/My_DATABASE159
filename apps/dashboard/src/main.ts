@@ -8,6 +8,7 @@ import Projects from './views/Projects.vue';
 import Collections from './views/Collections.vue';
 import Records from './views/Records.vue';
 import Settings from './views/Settings.vue';
+import ApplicationUsers from './views/ApplicationUsers.vue';
 import Docs from './views/Docs.vue';
 import './style.css';
 
@@ -23,6 +24,7 @@ const router = createRouter({
     { path: '/projects', component: Projects, meta: { title: 'Projects' } },
     { path: '/collections', component: Collections, meta: { title: 'Collections' } },
     { path: '/records', component: Records, meta: { title: 'Data explorer' } },
+    { path: '/application-users', component: ApplicationUsers, meta: { title: 'Application users' } },
     { path: '/settings', component: Settings, meta: { title: 'Project settings' } },
     { path: '/docs', component: Docs, meta: { title: 'Documentation' } },
     { path: '/:pathMatch(.*)*', redirect: '/overview' },
